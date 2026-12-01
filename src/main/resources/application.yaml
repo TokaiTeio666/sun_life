@@ -8,6 +8,9 @@ server:
       min-spare: 20
     accept-count: 500
     max-connections: 8192
+    # Tomcat 默认每条 keep-alive 连接只处理 100 个请求，网关到 app 的连接会频繁重建；
+    # 本机基线 20k QPS 时 30s 产生约 6k 条连接，客户端临时端口被 TIME_WAIT 耗尽
+    max-keep-alive-requests: 100000
     # 暴露 tomcat.threads.busy 等 MBean 指标（容量评估需要看繁忙线程数）
     mbeanregistry:
       enabled: true
@@ -41,8 +44,11 @@ spring:
       lettuce:
         pool:
           max-active: 50
-          max-idle: 20
-          min-idle: 5
+          # max-idle 必须等于 max-active：commons-pool2 归还时若空闲数已达 max-idle 会直接销毁连接，
+          # 高并发下变成「借出 → 归还即销毁 → 下次再创建」。实测 564 次新建/s，
+          # GenericObjectPool.create() 的监视器锁平均等 25ms、P99 尾延迟被拖到 100ms 以上。
+          max-idle: 50
+          min-idle: 10
           max-wait: 2000ms
           time-between-eviction-runs: 10s
       timeout: 2000ms

@@ -183,6 +183,9 @@ sequenceDiagram
 
 ### 5.2 秒杀接口结果（Java 17 + Spring Boot 3.3.5 + Kafka 异步消息）
 
+> 这一组是 2026-11-10 的历史数据，当时还没升级 JDK 21，也没有阶段 3 的本地缓存、售罄标记、订单号本地生成等改造；
+> 与当前代码对应的容量见 5.5 的 2026-11-24 本机基线。
+
 | 并发 | 请求数 | 吞吐（QPS） | 平均 RT | P95 | P99 | 错误率 |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 200 | 285,334 | **9,580** | 20.4 ms | 27 ms | 31 ms | 0% |
@@ -210,7 +213,42 @@ sequenceDiagram
 10 轮独立试验，每轮 5 万个不同用户：`PFCOUNT` 与真实值平均绝对误差 **0.53%**，
 理论标准误差 0.81%，符合预期。
 
-### 5.5 结论（怎么向面试官讲）
+### 5.5 容量基线（阶段 3-1，本机受控基线）
+
+> 2026-11-24 实测（含当晚的 Redis 连接池修复，下表为**当前代码**），数据量 10 万用户 / 1 万店铺 /
+> 100 万订单 / 5 万笔记 / 30 万关注（149 MB）。**压测机 = 被测机**：服务跑在 WSL2（16 vCPU / 20 GB），
+> JMeter 在 Windows 宿主，共享同一颗 CPU，数字只能当这台机器的下限；分机扩展效率未测。
+> 口径、逐级数据、JFR 定位和瓶颈归因见 [docs/capacity-baseline-report.md](docs/capacity-baseline-report.md)
+> 第 9 节；故障演练见 [docs/stability-drills.md](docs/stability-drills.md)。
+
+组件上限（客户端同机，下限值）：
+
+| 组件 | 结果 |
+| --- | --- |
+| Redis GET / HGETALL / 单券 `seckill.lua` | 13.7 万 / 13.5 万 / 12.7 万 ops/s，P99 < 0.7 ms |
+| MySQL 主键点查 / 热门笔记 | 20.2 万 / 14.9 万 次/s |
+| MySQL 热点行扣库存 | 单条 **83 单/s**；批量 24 条约 85 次/s ⇒ **约 2,040 单/s** |
+| Kafka 生产（acks=all）/ 消费 | 55.2 万 条/s / 138 万 条/s |
+
+单实例拐点（P99 < 100 ms，错误率 < 0.1%）：
+
+| 场景 | 拐点并发 / QPS | 安全容量（×60–70%） | 拐点时先到顶的 |
+| --- | ---: | ---: | --- |
+| 店铺详情 `/shop/{id}` | 200 / 24,260 | 14.6k–17.0k | 400 并发服务端 P99 仍低，**压测端先到顶** |
+| 混合场景（店铺 70 / 笔记 15 / Feed 10 / 秒杀 5） | 100 / 16,460；200 并发 16,651 但 QPS 不再增长 | 9.9k–11.5k | **Hikari pending 21**；提到 60 后 pending 消失，但 QPS 只多约 3%、400 并发 P99 不变 |
+| 秒杀 `/voucher-order/seckill/21` | 200 / 14,999 | 9.0k–10.5k | 800 并发时 nginx 上游临时端口耗尽（`EADDRNOTAVAIL`） |
+
+- 当晚追加压测最大的发现：Redis 连接池 `max-idle: 20` 小于 `max-active: 50`，commons-pool2 **归还即销毁**，
+  实测 564 条新建连接/s、`GenericObjectPool.create()` 平均等锁 25 ms；调到 50/10 后
+  `/blog/hot` 5.8k → 11.9k QPS（P99 159 → 18 ms），混合 200 并发 P99 188 → 40 ms；
+- 修复后 Redis / MySQL 的 CPU 都不是瓶颈：`DB_POOL_MAX=60` 的 A/B 只多约 3% QPS、400 并发 P99 仍 103 ms，
+  下一层在应用侧分配/序列化；秒杀 800 并发卡在网关端口；
+- 顺带修掉另外两个问题：旧数据卷缺 `migration_v2.sql` 索引（热门笔记 799 → 148,932 次/s）、
+  nginx 1.18 + Tomcat 默认每条连接只处理 100 个请求（1.33% `BindException`）；
+- 秒杀的硬上限仍是单券热点行写（批量聚合后约 2k 单/s）；
+- 故障演练（杀副本 / Redis 重启 / Kafka 停机 / 过载）见 [docs/stability-drills.md](docs/stability-drills.md)。
+
+### 5.6 结论（怎么向面试官讲）
 
 1. 秒杀链路在 200~1000 并发下保持 **约 9,600~10,000 QPS**，1000 并发时 P99 117ms，主要错误是本地 Windows
    accept 队列溢出导致的 TCP 连接拒绝，不是业务错误；
@@ -218,7 +256,9 @@ sequenceDiagram
    已用一条非法消息验证过死信链路；
 3. 缓存链路的价值可以用 **MySQL 查询量**直接量化：同压下从 25 万次降到 7 次；
 4. 布隆过滤器能把「不存在的 id」挡在 Redis 之前（`/shop/999999` 不产生 SQL）；
-5. 点赞 BitMap 相比 ZSet，10 万用户内存从 **8.2MB 降到 16KB**；UV 用 HLL，5 万 UV 误差约 **0.5%**。
+5. 点赞 BitMap 相比 ZSet，10 万用户内存从 **8.2MB 降到 16KB**；UV 用 HLL，5 万 UV 误差约 **0.5%**；
+6. 阶段 3-1 的本机基线（5.5）进一步证明：读路径不是瓶颈，秒杀的硬上限是单券热点行写；混合场景的拖尾在应用侧的
+   热门笔记 / Feed，所以 3-2 先做低风险的应用层优化，库存分段只在目标单券峰值超过约 2k/s 时才做。
 
 > 完整数据：`perf/report-*/statistics.json` 与 `perf/*.jtl`（本地生成，未入库）；
 > 复现步骤见 `perf/README.md`。
@@ -323,7 +363,9 @@ jmeter -n -t perf/shop-detail-bench.jmx -JTHREADS=200 -JSERVER_PORT=8081 `
 ```
 
 完整口径、重置脚本与实测数据见 [`perf/README.md`](perf/README.md)。
-容量基线（组件单测、单实例拐点、扩展效率、混合场景、容量模型）见 [`perf/baseline/README.md`](perf/baseline/README.md)。
+容量基线（组件单测、单实例拐点、扩展效率、混合场景、容量模型）见 [`perf/baseline/README.md`](perf/baseline/README.md)；
+2026-11-24 的本机实测结果与瓶颈归因见 [`docs/capacity-baseline-report.md`](docs/capacity-baseline-report.md)；
+杀副本 / Redis 重启 / Kafka 停机 / 过载保护的演练记录见 [`docs/stability-drills.md`](docs/stability-drills.md)。
 
 ---
 
@@ -369,9 +411,10 @@ src/main/java/com/hmdp/
 ## 八、已知限制与后续规划
 
 - [ ] 支付为模拟接口，未接入真实支付回调与对账；
-- [ ] 未做接口限流（可加 Redis 令牌桶）；
-- [ ] 单机部署，未验证多实例消费水平扩展（Kafka 消费组天然支持分区分配）；
-- [ ] 超时关单是单机 `@Scheduled`，多实例需加分布式锁或改用延迟 Topic；
+- [ ] 应用层全局限流 / 熔断未接入（秒杀接口在网关按 IP 限流 20r/s 已实现，DB 回源另有并发闸）；
+- [ ] 多副本已支持并验证过功能；**扩展效率（线性度）尚未在压测机分离的环境实测**，本机基线见
+      [`docs/capacity-baseline-report.md`](docs/capacity-baseline-report.md)；
+- [x] 超时关单多实例互斥（Redisson 锁，集群内同一时刻只有一个实例执行）；
 - [ ] Lua 扣减成功与 Kafka 投递之间仍存在极小窗口，生产可用 outbox / 本地消息表彻底解决；
 - [x] Docker 一键启动（`deploy/`，MySQL/Redis/Kafka/应用 全容器化）。
 
