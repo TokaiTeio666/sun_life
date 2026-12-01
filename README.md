@@ -235,13 +235,14 @@ sequenceDiagram
 | 场景 | 拐点并发 / QPS | 安全容量（×60–70%） | 拐点时先到顶的 |
 | --- | ---: | ---: | --- |
 | 店铺详情 `/shop/{id}` | 200 / 24,260 | 14.6k–17.0k | 400 并发服务端 P99 仍低，**压测端先到顶** |
-| 混合场景（店铺 70 / 笔记 15 / Feed 10 / 秒杀 5） | 100 / 16,460；200 并发 16,651 但 QPS 不再增长 | 9.9k–11.5k | **Hikari pending 21**：MySQL 连接池（30），MySQL CPU <1 核 |
+| 混合场景（店铺 70 / 笔记 15 / Feed 10 / 秒杀 5） | 100 / 16,460；200 并发 16,651 但 QPS 不再增长 | 9.9k–11.5k | **Hikari pending 21**；提到 60 后 pending 消失，但 QPS 只多约 3%、400 并发 P99 不变 |
 | 秒杀 `/voucher-order/seckill/21` | 200 / 14,999 | 9.0k–10.5k | 800 并发时 nginx 上游临时端口耗尽（`EADDRNOTAVAIL`） |
 
 - 当晚追加压测最大的发现：Redis 连接池 `max-idle: 20` 小于 `max-active: 50`，commons-pool2 **归还即销毁**，
   实测 564 条新建连接/s、`GenericObjectPool.create()` 平均等锁 25 ms；调到 50/10 后
   `/blog/hot` 5.8k → 11.9k QPS（P99 159 → 18 ms），混合 200 并发 P99 188 → 40 ms；
-- 修复后 Redis / MySQL 的 CPU 都不是瓶颈：混合 200 并发后卡在 `DB_POOL_MAX=30`，秒杀 800 并发卡在网关端口；
+- 修复后 Redis / MySQL 的 CPU 都不是瓶颈：`DB_POOL_MAX=60` 的 A/B 只多约 3% QPS、400 并发 P99 仍 103 ms，
+  下一层在应用侧分配/序列化；秒杀 800 并发卡在网关端口；
 - 顺带修掉另外两个问题：旧数据卷缺 `migration_v2.sql` 索引（热门笔记 799 → 148,932 次/s）、
   nginx 1.18 + Tomcat 默认每条连接只处理 100 个请求（1.33% `BindException`）；
 - 秒杀的硬上限仍是单券热点行写（批量聚合后约 2k 单/s）；

@@ -304,7 +304,7 @@ spring.data.redis.lettuce.pool:
 
 | 优先级 | 项 | 依据 |
 | --- | --- | --- |
-| 1 | 验证 `DB_POOL_MAX=60`（MySQL `max_connections=300`，CPU 仍 <1 核） | 混合 200 并发 Hikari pending 21 |
+| 1 | ~~验证 `DB_POOL_MAX=60`~~ **已验证：pending 消失，但 QPS 只多约 3%、400 并发 P99 不变（见 9.7）** | 混合 200 并发 Hikari pending 21 |
 | 2 | 去掉 `BeanUtil.copyProperties`：热门笔记/Feed 每次请求复制 5 个 Blog，Hutool 注解反射占分配约 16.6% | JFR |
 | 3 | 列表接口用轻量 DTO（不带 `content`）或缓存序列化结果：hot 响应平均 9 KB、feed 3.7 KB | JMeter `bytes`，JFR 分配 |
 | 4 | nginx `upstream keepalive` 从 64 调大，或直接加副本 | 800 并发 `EADDRNOTAVAIL` |
@@ -316,3 +316,24 @@ spring.data.redis.lettuce.pool:
 Redis 连接池的经验规则：**`max-idle` 必须等于 `max-active`**，否则高并发下连接会被反复销毁重建。
 当前代码的第一个瓶颈已经转移到 MySQL 连接池和应用侧的对象分配/序列化；稳定性与故障演练见
 [stability-drills.md](stability-drills.md)。
+
+### 9.7 补测：DB 连接池 30 → 60（2026-11-25）
+
+混合场景 200 并发时 Hikari pending 最高 21，怀疑 `DB_POOL_MAX=30` 是硬瓶颈。保持其它参数不变，
+仅把它提到 60（MySQL `max_connections=300`，1 副本），用同一混合拐点重跑：
+
+| 并发 | `DB_POOL_MAX=30` | `DB_POOL_MAX=60` | 变化 |
+| ---: | ---: | ---: | ---: |
+| 50 | 13,697 QPS / P99 10 ms | 14,386 / 8 ms | +5.0% / −2 ms |
+| 100 | 16,460 / 18 ms | 16,898 / 21 ms | +2.7% / +3 ms |
+| 200 | 16,651 / 40 ms（pending 21） | 17,089 / 38 ms（pending 0） | +2.6% / −2 ms |
+| 400 | 17,156 / 106 ms（pending 21） | 17,272 / 103 ms（起压瞬间 pending 15–24） | +0.7% / −3 ms |
+
+- 稳态 pending 确实消失了，但吞吐只有 0.7%–5% 的提升，**400 并发 P99 仍是 103 ms（>100 ms SLO），拐点没有右移**；
+- 说明 pending 是「突发借还」的表现，不是真正的硬上限；400 并发时 MySQL 仍只有约 1 核、行锁约 5 次/s，
+  下一层更可能在应用侧的分配/序列化（见 9.5 第 2、3 项），而不是连接数；
+- **结论：保持 `DB_POOL_MAX=30` 作为默认**（`副本数 × 30 < max_connections` 更容易满足），
+  60 只作为低副本数下的余量；不要把它当扩容手段。
+
+结果目录：`perf/baseline/results/20261125-011325-knee-mixed-bench/summary.md`、
+`perf/baseline/results/dbpool60-metrics.csv`。
