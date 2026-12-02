@@ -266,7 +266,7 @@ class Seeder:
                 "       E'全场通用\\n无需预约\\n可无限叠加\\n不兑现、不找零\\n仅限堂食',\n"
                 f"       {face} * (80 + ({vid} % 16)) / 100, {face}, CASE WHEN {vid} % 10 = 0 THEN 1 ELSE 0 END, 1\n"
                 f"FROM {self.series(cnt)};\n"
-                # 秒杀券活动全部已结束（至少 3 天前）：SeckillStockInitializer 只预热未过期的券，
+                # 秒杀券活动全部已结束（至少 3 天前）：seckill-service 启动时只预热未过期的券，
                 # 否则每个副本启动时要为几万张券逐个访问 Redis
                 "INSERT INTO tb_seckill_voucher (voucher_id, stock, begin_time, end_time)\n"
                 f"SELECT {vid}, floor(random() * 200)::int, now() - (10 + {vid} % 80) * interval '1 day', now() - (3 + {vid} % 80) * interval '1 day'\n"

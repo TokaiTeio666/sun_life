@@ -30,7 +30,7 @@ docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.monitoring.
 
 - 应用的管理端口与业务端口分离（`management.server.port=9081`），网关 nginx 只代理 8081；
 - nginx 额外对 `/actuator`、`/api/actuator` 直接返回 404，防止有人把管理端口改回 8081 后意外暴露；
-- 扩缩容（`--scale app=N`）后 Prometheus 通过 Docker DNS 在 15s 内自动发现新副本，无需改配置。
+- 扩缩容（如 `--scale seckill-service=N`）后 Prometheus 通过 Docker DNS 在 15s 内自动发现新副本，无需改配置。
 
 ## 2. 指标来源
 

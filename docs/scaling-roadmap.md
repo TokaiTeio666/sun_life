@@ -63,11 +63,11 @@ DB 库存 = Redis 库存；约 2000 笔订单只执行了约 83 次库存 UPDATE
 - **定时任务**：超时关单用 Redisson `tryLock` 保证集群内同一时刻只有一个实例执行。
 - **消息消费**：秒杀主题 3 → 12 分区（只能增不能减），消费组并行度 = 分区数；`实例数 × concurrency ≤ 分区数`。
 - **网关**（`deploy/frontend/nginx.conf`）：
-  - `upstream` 负载均衡到所有 app 副本，`keepalive 64` 复用长连接，失败自动切换副本；
+  - `upstream` 负载均衡到各服务的所有副本，`keepalive 64` 复用长连接，失败自动切换副本；
   - 秒杀接口按 IP 限流 `20r/s, burst 40`，超出返回 429；
   - gzip、静态资源 7 天缓存、`X-Real-IP` 透传（验证码 IP 限流依赖）。
 - **防刷**：验证码同一手机号 60s 一次、同一 IP 每小时 20 次。
-- **部署**：`docker compose -f deploy/docker-compose.yml up -d --scale app=3`，然后 `restart frontend`。
+- **部署**：`docker compose -f deploy/docker-compose.yml up -d --scale seckill-service=3`（按服务各自扩容），然后 `restart frontend`。
 
 **容量估算**：每个副本 Hikari 30 连接，副本数 × 30 需小于 PostgreSQL `max_connections`（默认 100，`PG_MAX_CONNECTIONS`），
 副本超过 3 个时调大连接数、调小 `DB_POOL_MAX`，或在前面加 PgBouncer（transaction 模式）。

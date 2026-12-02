@@ -291,8 +291,8 @@ deploy\stop.bat   # 或 sh deploy/stop.sh
 | `postgres` | postgres:16.4 | 首次启动（数据卷为空时）自动导入 `hmdp.sql` 建表与初始数据，开启 `pg_stat_statements`，数据卷 `hmdp-pg16-data` |
 | `redis` | redis:7.2 | 缓存/布隆过滤器/位图/HLL/锁/库存 |
 | `kafka` | apache/kafka:3.7.0 | KRaft 单节点，秒杀异步消息 / 重试 / DLT |
-| `app` | 本地构建（eclipse-temurin:21-jre） | Spring Boot 3 应用，无状态，可 `--scale app=N` 多副本 |
-| `frontend` | nginx:1.18-alpine | 前端静态页 + 网关：`/api`（8080）与 8081 入口均负载均衡到所有 `app` 副本，秒杀接口限流 |
+| `user-service` / `shop-service` / `blog-service` / `seckill-service` | 本地构建（`hmdp-go/Dockerfile`，alpine） | 4 个 Go 微服务，无状态，可各自 `--scale <服务>=N` 多副本 |
+| `frontend` | nginx:1.18-alpine | 前端静态页 + 网关：`/api`（8080）与 8081 入口按路径前缀路由到对应服务并在其副本间负载均衡，秒杀接口限流 |
 
 > 访问方式：
 > - **前端页面（推荐）**：浏览器打开 `http://localhost:8080`（nginx 托管，登录/秒杀均在页面操作）
@@ -300,8 +300,8 @@ deploy\stop.bat   # 或 sh deploy/stop.sh
 >
 > 端口映射默认避开本机冲突（PostgreSQL 5433、Redis 6380、Kafka 9092），
 > 可在 `deploy/.env` 中修改；应用宿主端口默认 8081（`APP_PORT`）、前端端口默认 8080（`WEB_PORT`）。
-> 秒杀库存由应用启动时自动预热（见 4.1 可靠性设计 / `SeckillStockInitializer`），无需手动初始化。
-> 扩容到多副本：`docker compose -f deploy/docker-compose.yml up -d --scale app=3`，之后 `restart frontend` 让 nginx 重新解析副本。
+> 秒杀库存由 seckill-service 启动时自动预热，无需手动初始化。
+> 扩容到多副本：`docker compose -f deploy/docker-compose.yml up -d --scale seckill-service=3`（按服务各自扩容），之后 `restart frontend` 让 nginx 重新解析副本。
 > 旧的 MySQL 数据卷 `hmdp-mysql8-data` 不会迁移；PG 数据卷首次启动即包含全部索引，压测数据用 `perf/baseline/seed_data.py` 重新生成。
 > 扩容路线与各阶段优化说明见 [docs/scaling-roadmap.md](docs/scaling-roadmap.md)。
 > 原理性知识笔记（连接池、拐点与安全容量等）见 [docs/knowledge/](docs/knowledge/README.md)。
@@ -319,16 +319,20 @@ deploy\stop.bat   # 或 sh deploy/stop.sh
 | --- | --- |
 | Go | 1.23+（见 [hmdp-go/README.md](hmdp-go/README.md) 的本机运行方式） |
 | PostgreSQL | 16，库名 `hmdp`，导入 `deploy/db/hmdp.sql`；服务默认连 `127.0.0.1:5433`（`PG_DSN`） |
-| Redis | 7.x，默认 `127.0.0.1:6379` |
-| Kafka | 3.7.x，默认 `127.0.0.1:9092` |
+| Redis | 7.x，默认 `127.0.0.1:6380`（`REDIS_ADDR`） |
+| Kafka | 3.7.x，默认 `127.0.0.1:9092`（`KAFKA_BROKERS`） |
 
 ```bash
 # 1. 启动 PostgreSQL / Redis / Kafka（Kafka 可直接用 perf/docker-compose-kafka.yml）
 docker compose -f perf/docker-compose-kafka.yml up -d
 
-# 2. 编译运行（启动时自动预热秒杀库存、自动创建 Kafka topic）
-mvn clean package -DskipTests
-java -jar target/sun_life-0.0.1-SNAPSHOT.jar
+# 2. 分别启动 4 个服务（各开一个终端；seckill 启动时自动预热库存、自动创建 Kafka topic）
+cd hmdp-go
+go run ./services/user      # :8091
+go run ./services/shop      # :8092
+go run ./services/blog      # :8093（USER_SERVICE_URL 默认 http://127.0.0.1:8091）
+go run ./services/seckill   # :8094
+# 本地直连时按路径前缀访问对应端口；经网关访问用方式一的 8081
 ```
 
 ### 6.3 接口冒烟
@@ -388,7 +392,7 @@ jmeter -n -t perf/shop-detail-bench.jmx -JTHREADS=200 -JSERVER_PORT=8081 `
 | `service/impl/BlogServiceImpl.java` | 点赞 BitMap（userId 作 offset）+ 有界 ZSet TopN + 日 UV HyperLogLog + 点赞增量异步回写 |
 | `mq/LikeCountFlusher.java` | 点赞数定时批量回写 `tb_blog.liked`（改名取批、失败保留重试、Redisson 锁） |
 | `controller/BlogController.java` | 新增 `GET /blog/uv/{id}` 日 UV 查询 |
-| `pom.xml` / `application.yaml` / `deploy/Dockerfile` / `deploy/docker-compose.yml` | 升级 Java 21 / Spring Boot 3 / Redis 7，数据库由 MySQL 8 迁移到 PostgreSQL 16，补齐 Boot 3 配置 |
+| `deploy/docker-compose.yml` | 升级 Redis 7，数据库由 MySQL 8 迁移到 PostgreSQL 16（Java 21 / Spring Boot 3 的构建文件已随 Go 重构删除） |
 | `perf/gen_tokens.ps1` / `perf/bench-voucher.sql` / `perf/shop-detail-bench.jmx` | 无 Python 依赖的压测数据准备与缓存 A/B 脚本 |
 | `perf/lock-failover-demo.ps1` | 复现 Redis 主从切换导致分布式锁失效，验证 DB 唯一索引兜底的必要性 |
 

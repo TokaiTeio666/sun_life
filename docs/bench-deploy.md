@@ -55,7 +55,7 @@
 | `KAFKA_EXTERNAL_HOST` / `KAFKA_EXTERNAL_PORT` | `localhost` / `9094` | Kafka 给 compose 网络外的客户端用的对外地址 |
 | `APP_JAVA_OPTS` | `-Xms256m -Xmx512m ...` | app 的 JVM 参数 |
 | `PG_MAX_CONNECTIONS` / `PG_SHARED_BUFFERS` / `PG_EFFECTIVE_CACHE_SIZE` / `PG_MAX_WAL_SIZE` | `100` / `128MB` / `4GB` / `1GB` | PostgreSQL 容量参数（`POSTGRES_PASSWORD` 为密码，宿主端口 `PG_PORT` 默认 5433） |
-| `APP_CPUS` | `2` | 每个 app 副本的 CPU 上限（只在 `docker-compose.bench-app.yml` 里生效） |
+| `APP_CPUS` | `2` | 每个服务副本的 CPU 上限（只在 `docker-compose.bench-app.yml` 里生效） |
 
 Kafka 现在有两个监听器：compose 网络内的客户端仍然用 `kafka:9092`，网络外的客户端用 `<KAFKA_EXTERNAL_HOST>:9094`。
 
@@ -86,18 +86,15 @@ docker exec hmdp-kafka /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-s
 如果第一行是 `localhost:9094`，说明 `KAFKA_EXTERNAL_HOST` 没有生效（漏配，或启动时没带 `--env-file`）。
 这时应用机上的 app 能连上 9094，但拿到的 broker 地址是 `localhost`，秒杀订单发不出去。改好后重新 `up -d kafka`。
 
-**应用机**（先打 jar，再叠加监控和应用机专用覆盖文件）：
+**应用机**（叠加监控和应用机专用覆盖文件；Go 编译在镜像构建阶段完成，本机只需要 Docker）：
 
 ```bash
-# 没装 JDK / Maven 时用容器打包
-docker run --rm -v "$PWD":/w -v hmdp-m2:/root/.m2 -w /w maven:3.9-eclipse-temurin-21 mvn -q clean package -DskipTests
-
 BENCH="--env-file deploy/bench.env -f deploy/docker-compose.yml -f deploy/docker-compose.monitoring.yml -f deploy/docker-compose.bench-app.yml --profile resources"
-docker compose $BENCH up -d --build --scale app=1
+docker compose $BENCH up -d --build
 curl http://localhost:8081/shop/1        # 返回店铺 JSON 即三台机器已连通
 ```
 
-`docker-compose.bench-app.yml` 让应用机不启动 postgres / redis / kafka，并给每个 app 副本加 CPU 上限。
+`docker-compose.bench-app.yml` 让应用机不启动 postgres / redis / kafka，并给每个服务副本加 CPU 上限（`APP_CPUS`）。扩容某个服务：`--scale seckill-service=2`。
 
 ## 造数与压测（在压测机上）
 
@@ -136,7 +133,7 @@ python3 perf/baseline/baseline.py scale --jmx perf/mixed-bench.jmx --host 10.0.0
 应用机上调副本数：
 
 ```bash
-docker compose $BENCH up -d --no-build --no-recreate --scale app=4 && docker compose $BENCH restart frontend
+docker compose $BENCH up -d --no-build --no-recreate --scale user-service=4 --scale shop-service=4 --scale blog-service=4 --scale seckill-service=4 && docker compose $BENCH restart frontend
 ```
 
 副本数 × `DB_POOL_MAX` 要明显小于 `PG_MAX_CONNECTIONS`（PG 每个连接一个后端进程，连接多了内存和调度开销都上来）；示例配置是 6 × 30 = 180，上限 500。

@@ -86,7 +86,7 @@ KAFKA_BOOTSTRAP=10.0.0.5:9094 bash perf/baseline/component-bench.sh
 ## 第 2 步：单实例找拐点
 
 ```bash
-docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.monitoring.yml up -d --scale app=1
+docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.monitoring.yml up -d
 docker compose -f deploy/docker-compose.yml restart frontend
 
 python perf/baseline/baseline.py knee --jmx perf/shop-detail-bench.jmx --host <网关IP> \
@@ -110,7 +110,7 @@ python perf/baseline/baseline.py scale --jmx perf/mixed-bench.jmx --token-file t
     --host <网关IP> --threads 1600 --replicas 1,2,4,8
 ```
 
-脚本依次 `--scale app=N`、等所有副本 healthy、重启网关、预热 15s，再正式压测。
+脚本依次把 `--services` 里的服务（默认 4 个全部）`--scale` 到 N、等所有副本 healthy、重启网关、预热 15s，再正式压测。
 `扩展效率 = N 副本 QPS ÷ (N × 单副本 QPS)`，**哪一级之后效率掉到 0.7 以下，就说明某个共享组件到顶了**——
 对照同一时段的 Redis CPU、PostgreSQL 锁等待会话（`pg_lock_waiting_sessions`）/ 连接数（`pg_stat_database_numbackends`）、Kafka lag、Hikari pending，先饱和的就是改造的第一优先级。
 
