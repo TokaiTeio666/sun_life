@@ -15,6 +15,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/segmentio/kafka-go"
 
+	"hmdp/pkg/infra"
 	"hmdp/pkg/kafkax"
 	"hmdp/pkg/keys"
 )
@@ -34,6 +35,9 @@ var (
 	})
 	deadLetters = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "hmdp_seckill_dead_letter_total", Help: "进入死信主题的订单消息数",
+	})
+	dbUnavailableWaits = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "hmdp_seckill_db_unavailable_waits_total", Help: "落库时数据库不可用（主从切换等）而等待重试的次数",
 	})
 	timeoutClosed = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "hmdp_order_timeout_closed_total", Help: "超时关闭的未支付订单数",
@@ -66,7 +70,13 @@ func (c *orderConsumer) run(ctx context.Context, r *kafka.Reader) {
 			time.Sleep(time.Second)
 			continue
 		}
-		c.handle(ctx, msgs)
+		bctx, span := kafkax.StartConsumeBatch(ctx, keys.SeckillOrderTopic, keys.SeckillOrderGroup, msgs)
+		err = c.handle(bctx, msgs)
+		span.End()
+		if err != nil {
+			// 停机打断了处理：不提交位点，重启后（或分区转给其他副本后）重新消费，主键保证幂等
+			return
+		}
 		// 位点提交失败不丢数据：重启后重复消费，由主键幂等
 		if err := r.CommitMessages(context.WithoutCancel(ctx), msgs...); err != nil {
 			slog.Warn("提交秒杀订单位点失败", "err", err)
@@ -82,7 +92,8 @@ func parseOrder(m kafka.Message) (order, error) {
 	return order{ID: msg.ID, UserID: msg.UserID, VoucherID: msg.VoucherID}, nil
 }
 
-func (c *orderConsumer) handle(ctx context.Context, msgs []kafka.Message) {
+// handle 处理一批消息；只有 ctx 被取消（停机）时返回错误，此时调用方不能提交位点。
+func (c *orderConsumer) handle(ctx context.Context, msgs []kafka.Message) error {
 	// 1. 快速路径
 	orders := make([]order, 0, len(msgs))
 	parseOK := true
@@ -95,35 +106,71 @@ func (c *orderConsumer) handle(ctx context.Context, msgs []kafka.Message) {
 		orders = append(orders, o)
 	}
 	if parseOK {
-		created, err := c.createBatch(ctx, orders)
-		if err == nil {
-			ordersCreated.WithLabelValues("batch").Add(float64(len(created)))
-			ordersDuplicate.Add(float64(len(orders) - len(created)))
-			c.cacheStatus(ctx, created)
-			return
+		wait := newUnavailableWait()
+		for {
+			created, err := c.createBatch(ctx, orders)
+			if err == nil {
+				ordersCreated.WithLabelValues("batch").Add(float64(len(created)))
+				ordersDuplicate.Add(float64(len(orders) - len(created)))
+				c.cacheStatus(ctx, created)
+				return nil
+			}
+			if !infra.IsUnavailable(err) {
+				slog.Warn("批量创建秒杀订单失败，降级为逐条处理", "size", len(msgs), "err", err)
+				break
+			}
+			// 数据库暂不可用（主从切换中）：整批原地等待重试，不降级、不进死信
+			if err := wait.sleep(ctx, len(msgs), err); err != nil {
+				return err
+			}
 		}
-		slog.Warn("批量创建秒杀订单失败，降级为逐条处理", "size", len(msgs), "err", err)
 	}
 	batchFallback.Inc()
-	// 2. 降级路径：逐条，失败重试后进死信，不阻塞后面的消息
+	// 2. 降级路径：逐条，数据错误重试 3 次后进死信，不阻塞后面的消息；数据库不可用时原地等待，不计入次数
 	for _, m := range msgs {
 		var err error
-		for attempt := 0; attempt <= 3; attempt++ {
-			if attempt > 0 {
-				select {
-				case <-ctx.Done():
-					return
-				case <-time.After(500 * time.Millisecond):
-				}
-			}
+		wait := newUnavailableWait()
+		for attempt := 0; ; {
 			if err = c.handleOne(ctx, m); err == nil || isPermanent(err) {
 				break
+			}
+			if infra.IsUnavailable(err) {
+				if werr := wait.sleep(ctx, 1, err); werr != nil {
+					return werr
+				}
+				continue
+			}
+			if attempt++; attempt > 3 {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(500 * time.Millisecond):
 			}
 		}
 		if err != nil {
 			c.deadLetter(ctx, m, err)
 		}
 	}
+	return nil
+}
+
+// unavailableWait 数据库不可用时的指数退避（200ms 起，最长 5s），无限等待直到恢复或停机。
+type unavailableWait struct{ d time.Duration }
+
+func newUnavailableWait() *unavailableWait { return &unavailableWait{d: 200 * time.Millisecond} }
+
+func (w *unavailableWait) sleep(ctx context.Context, size int, cause error) error {
+	dbUnavailableWaits.Inc()
+	slog.Warn("数据库暂不可用，等待后重试（不进死信）", "size", size, "backoff", w.d, "err", cause)
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(w.d):
+	}
+	w.d = min(w.d*2, 5*time.Second)
+	return nil
 }
 
 var errBadMessage = errors.New("非法消息")
@@ -241,10 +288,9 @@ func (c *orderConsumer) cacheStatus(ctx context.Context, orders []order) {
 
 func (c *orderConsumer) deadLetter(ctx context.Context, m kafka.Message, cause error) {
 	slog.Error("秒杀订单消费失败，投递死信", "partition", m.Partition, "offset", m.Offset, "value", string(m.Value), "err", cause)
-	err := c.dlt.WriteMessages(context.WithoutCancel(ctx), kafka.Message{
-		Key: m.Key, Value: m.Value,
-		Headers: []kafka.Header{{Key: "exception", Value: []byte(cause.Error())}},
-	})
+	// 保留原消息头（含 traceparent），死信也能追溯到最初的下单请求
+	headers := append(append([]kafka.Header(nil), m.Headers...), kafka.Header{Key: "exception", Value: []byte(cause.Error())})
+	err := c.dlt.WriteMessages(context.WithoutCancel(ctx), kafka.Message{Key: m.Key, Value: m.Value, Headers: headers})
 	if err != nil {
 		// 死信也发不出去：只能靠日志人工补偿
 		slog.Error("死信投递失败，需人工补偿", "value", string(m.Value), "err", err)

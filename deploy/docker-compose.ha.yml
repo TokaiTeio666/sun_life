@@ -1,0 +1,343 @@
+# ========== sun_life 存储层高可用编排（阶段 3：Redis 哨兵 + PostgreSQL 主从 + Kafka 3 broker） ==========
+# 与主编排叠加使用（可再叠加监控 / 链路追踪编排）：
+#   docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.ha.yml up -d --build
+#
+# 拓扑（单机 compose 演示；生产应把同一组件的各节点放到不同机器 / 可用区）：
+#   Redis       redis（初始主）+ redis-replica-1/2 + redis-sentinel-1/2/3（quorum 2）
+#   PostgreSQL  postgres（初始主）+ postgres-replica（流复制热备）+ pg-monitor（自动切换）
+#   Kafka       kafka / kafka-2 / kafka-3（KRaft，三节点都是 broker + controller），副本因子 3，min.insync.replicas 2
+#
+# 应用侧改动只有连接串（见文末 x-ha-app-env），业务代码不变：
+#   Redis  REDIS_SENTINEL_ADDRS：向哨兵查询当前主库，切换后自动重连新主
+#   PG     多主机 DSN + target_session_attrs=read-write：只连可写的那个节点
+#   Kafka  KAFKA_BROKERS 写全 3 个节点；KAFKA_REPLICATION_FACTOR=3 建主题
+#
+# 故障演练脚本：deploy/ha/failover-drill.sh；原理与取舍见 docs/high-availability.md
+#
+# 数据卷：Redis 主库、PostgreSQL 主库沿用单机版的卷（原有数据保留）；
+# Kafka 换用新卷（单节点 KRaft 元数据里只有 1 个 controller，不能直接扩成 3 节点仲裁）。
+
+x-redis-node: &redis-node
+  restart: unless-stopped
+  image: redis:7.2
+  healthcheck:
+    test: ["CMD", "redis-cli", "ping"]
+    interval: 5s
+    timeout: 3s
+    retries: 12
+
+# 所有存储节点使用固定 IP（见文末 networks），节点之间、应用到存储一律用 IP 连接。
+# 不能用主机名：容器宕机后 Docker 内置 DNS 查不到该名字，会转发给宿主机 DNS 直到超时（实测数秒），
+#   - Redis 哨兵：单线程事件循环被 DNS 阻塞，误判为时钟跳变而进入 TILT 保护模式，故障转移永远不会发生；
+#   - PG：仲裁每次探测宕机节点都卡在 DNS 上，切换耗时从约 10s 拉长到约 30s，应用建连同样被拖慢；
+#   - Kafka：生产者解析宕机 broker 超时，叠加 leader 重新选举，发送重试耗尽。
+# 固定 IP 规划：PG .31/.32，Redis .11–.13，哨兵 .21–.23，Kafka .41–.43
+#
+# 每个 Redis 节点的公共参数（见下方各节点 command）：
+#   appendonly + everysec：主库崩溃后被 restart 策略秒级拉起时，用 AOF 恢复（最多丢 1 秒），
+#     而不是用旧 RDB 快照「复活」并把旧数据同步给从库
+#   min-replicas-to-write 1：至少 1 个从库在 10 秒内确认过复制进度，主库才接受写入。
+#     网络分区时被隔离的旧主会拒绝写入，缩小切换期间的写丢失窗口（代价：两个从库都挂时主库只读）
+x-sentinel: &sentinel
+  restart: unless-stopped
+  image: redis:7.2
+  entrypoint: ["sh", "/ha/sentinel.sh"]
+  environment: &sentinel-env
+    REDIS_MASTER_NAME: mymaster
+    REDIS_INITIAL_MASTER: ${HA_NET_PREFIX:-172.28.0}.11
+    SENTINEL_QUORUM: "2"
+    SENTINEL_DOWN_AFTER_MS: "${SENTINEL_DOWN_AFTER_MS:-5000}"
+  healthcheck:
+    test: ["CMD-SHELL", "redis-cli -p 26379 sentinel get-master-addr-by-name mymaster | grep -q ."]
+    interval: 5s
+    timeout: 3s
+    retries: 12
+  depends_on:
+    redis: { condition: service_healthy }
+
+# PostgreSQL 两个节点共用的启动参数（在单机版基础上加复制相关参数）
+x-pg-command: &pg-command
+  - postgres
+  - -c
+  - timezone=Asia/Shanghai
+  - -c
+  - log_timezone=Asia/Shanghai
+  - -c
+  - log_min_duration_statement=200
+  - -c
+  - shared_preload_libraries=pg_stat_statements
+  - -c
+  - pg_stat_statements.track=all
+  - -c
+  - max_connections=${PG_MAX_CONNECTIONS:-100}
+  - -c
+  - shared_buffers=${PG_SHARED_BUFFERS:-128MB}
+  - -c
+  - effective_cache_size=${PG_EFFECTIVE_CACHE_SIZE:-4GB}
+  - -c
+  - max_wal_size=${PG_MAX_WAL_SIZE:-1GB}
+  # ---- 复制 ----
+  - -c
+  - hba_file=/ha/pg_hba.conf
+  - -c
+  - wal_level=replica
+  - -c
+  - max_wal_senders=10
+  # 从库短暂掉线后还能从主库补齐 WAL，不必重新全量复制
+  - -c
+  - wal_keep_size=${PG_WAL_KEEP_SIZE:-1GB}
+  - -c
+  - hot_standby=on
+  # 从库上的长查询不因主库 vacuum 被取消
+  - -c
+  - hot_standby_feedback=on
+  # 允许 pg_rewind（目前旧主重新加入用全量复制，保留该参数便于以后改为增量回退）
+  - -c
+  - wal_log_hints=on
+  # 异步复制（默认）。要求零丢失可设 PG_SYNC_STANDBY='*'：每次提交等从库确认，
+  # 代价是从库宕机时主库写入阻塞，并增加一次网络往返的提交延迟
+  - -c
+  - synchronous_standby_names=${PG_SYNC_STANDBY:-}
+
+x-pg-node: &pg-node
+  restart: unless-stopped
+  image: postgres:16.4
+  entrypoint: ["bash", "/ha/pg-ha-entrypoint.sh"]
+  command: *pg-command
+  healthcheck:
+    test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d hmdp"]
+    interval: 5s
+    timeout: 5s
+    retries: 24
+
+x-kafka-env: &kafka-env
+  KAFKA_PROCESS_ROLES: broker,controller
+  KAFKA_LISTENERS: PLAINTEXT://:9092,EXTERNAL://:9094,CONTROLLER://:9093
+  KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+  KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+  KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT
+  # 三节点仲裁：任意 1 个节点宕机，剩下 2 个仍是多数派，controller 照常选主
+  KAFKA_CONTROLLER_QUORUM_VOTERS: 1@${HA_NET_PREFIX:-172.28.0}.41:9093,2@${HA_NET_PREFIX:-172.28.0}.42:9093,3@${HA_NET_PREFIX:-172.28.0}.43:9093
+  # 三个节点必须用同一个集群 id 格式化存储
+  CLUSTER_ID: "${KAFKA_CLUSTER_ID:-hmdpHaKafkaCluster0001}"
+  KAFKA_DEFAULT_REPLICATION_FACTOR: 3
+  # 与生产者 acks=all 配合：写入至少 2 个副本才算成功
+  KAFKA_MIN_INSYNC_REPLICAS: 2
+  KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+  # 不允许落后的副本当选 leader（宁可短暂不可用也不丢已确认的消息）
+  KAFKA_UNCLEAN_LEADER_ELECTION_ENABLE: "false"
+  KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+  KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+
+x-kafka-node: &kafka-node
+  restart: unless-stopped
+  image: apache/kafka:3.7.0
+  healthcheck:
+    test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+    interval: 10s
+    timeout: 10s
+    retries: 18
+
+# 应用连接串（4 个服务相同）
+x-ha-app-env: &ha-app-env
+  PG_DSN: "postgres://postgres:${POSTGRES_PASSWORD:-123456}@${HA_NET_PREFIX:-172.28.0}.31:5432,${HA_NET_PREFIX:-172.28.0}.32:5432/hmdp?sslmode=disable&target_session_attrs=read-write&connect_timeout=3"
+  REDIS_SENTINEL_ADDRS: "${HA_NET_PREFIX:-172.28.0}.21:26379,${HA_NET_PREFIX:-172.28.0}.22:26379,${HA_NET_PREFIX:-172.28.0}.23:26379"
+  REDIS_MASTER_NAME: mymaster
+  KAFKA_BROKERS: "${HA_NET_PREFIX:-172.28.0}.41:9092,${HA_NET_PREFIX:-172.28.0}.42:9092,${HA_NET_PREFIX:-172.28.0}.43:9092"
+  KAFKA_REPLICATION_FACTOR: "3"
+
+# 应用启动前全部存储节点就绪（主题副本因子 3 需要 3 个 broker 都已注册）
+x-ha-app-deps: &ha-app-deps
+  postgres: { condition: service_healthy }
+  redis-sentinel-1: { condition: service_healthy }
+  redis-sentinel-2: { condition: service_healthy }
+  redis-sentinel-3: { condition: service_healthy }
+  redis-replica-1: { condition: service_healthy }
+  kafka: { condition: service_healthy }
+  kafka-2: { condition: service_healthy }
+  kafka-3: { condition: service_healthy }
+
+services:
+  # ---------------------------------------------------------------- Redis
+  redis:
+    command: redis-server --replica-announce-ip ${HA_NET_PREFIX:-172.28.0}.11 --appendonly yes --appendfsync everysec --min-replicas-to-write ${REDIS_MIN_REPLICAS_TO_WRITE:-1} --min-replicas-max-lag 10
+    networks:
+      default: { ipv4_address: "${HA_NET_PREFIX:-172.28.0}.11" }
+
+  redis-replica-1:
+    <<: *redis-node
+    container_name: hmdp-redis-replica-1
+    command: redis-server --replicaof ${HA_NET_PREFIX:-172.28.0}.11 6379 --replica-announce-ip ${HA_NET_PREFIX:-172.28.0}.12 --appendonly yes --appendfsync everysec --min-replicas-to-write ${REDIS_MIN_REPLICAS_TO_WRITE:-1} --min-replicas-max-lag 10
+    networks:
+      default: { ipv4_address: "${HA_NET_PREFIX:-172.28.0}.12" }
+    volumes:
+      - redis-replica-1-data:/data
+    depends_on:
+      redis: { condition: service_healthy }
+
+  redis-replica-2:
+    <<: *redis-node
+    container_name: hmdp-redis-replica-2
+    command: redis-server --replicaof ${HA_NET_PREFIX:-172.28.0}.11 6379 --replica-announce-ip ${HA_NET_PREFIX:-172.28.0}.13 --appendonly yes --appendfsync everysec --min-replicas-to-write ${REDIS_MIN_REPLICAS_TO_WRITE:-1} --min-replicas-max-lag 10
+    networks:
+      default: { ipv4_address: "${HA_NET_PREFIX:-172.28.0}.13" }
+    volumes:
+      - redis-replica-2-data:/data
+    depends_on:
+      redis: { condition: service_healthy }
+
+  redis-sentinel-1:
+    <<: *sentinel
+    container_name: hmdp-redis-sentinel-1
+    environment: { <<: *sentinel-env, SENTINEL_ANNOUNCE: "${HA_NET_PREFIX:-172.28.0}.21" }
+    networks:
+      default: { ipv4_address: "${HA_NET_PREFIX:-172.28.0}.21" }
+    ports: ["${SENTINEL_PORT_1:-26379}:26379"]
+    volumes: ["./ha/redis:/ha:ro", "redis-sentinel-1-data:/data"]
+
+  redis-sentinel-2:
+    <<: *sentinel
+    container_name: hmdp-redis-sentinel-2
+    environment: { <<: *sentinel-env, SENTINEL_ANNOUNCE: "${HA_NET_PREFIX:-172.28.0}.22" }
+    networks:
+      default: { ipv4_address: "${HA_NET_PREFIX:-172.28.0}.22" }
+    volumes: ["./ha/redis:/ha:ro", "redis-sentinel-2-data:/data"]
+
+  redis-sentinel-3:
+    <<: *sentinel
+    container_name: hmdp-redis-sentinel-3
+    environment: { <<: *sentinel-env, SENTINEL_ANNOUNCE: "${HA_NET_PREFIX:-172.28.0}.23" }
+    networks:
+      default: { ipv4_address: "${HA_NET_PREFIX:-172.28.0}.23" }
+    volumes: ["./ha/redis:/ha:ro", "redis-sentinel-3-data:/data"]
+
+  # ---------------------------------------------------------------- PostgreSQL
+  postgres:
+    <<: *pg-node
+    environment:
+      PEER_HOST: "${HA_NET_PREFIX:-172.28.0}.32"
+      INITIAL_ROLE: primary
+      NODE_NAME: postgres
+    networks:
+      default: { ipv4_address: "${HA_NET_PREFIX:-172.28.0}.31" }
+    volumes:
+      - ./ha/postgres:/ha:ro
+
+  postgres-replica:
+    <<: *pg-node
+    container_name: hmdp-postgres-replica
+    environment:
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-123456}"
+      TZ: Asia/Shanghai
+      PEER_HOST: "${HA_NET_PREFIX:-172.28.0}.31"
+      INITIAL_ROLE: standby
+      NODE_NAME: postgres-replica
+    networks:
+      default: { ipv4_address: "${HA_NET_PREFIX:-172.28.0}.32" }
+    ports:
+      - "${PG_REPLICA_PORT:-5435}:5432"
+    volumes:
+      - postgres-replica-data:/var/lib/postgresql/data
+      - ./ha/postgres:/ha:ro
+
+  pg-monitor:
+    restart: unless-stopped
+    image: postgres:16.4
+    container_name: hmdp-pg-monitor
+    entrypoint: ["bash", "/ha/pg-monitor.sh"]
+    environment:
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-123456}"
+      PG_NODES: "${HA_NET_PREFIX:-172.28.0}.31 ${HA_NET_PREFIX:-172.28.0}.32"
+      # 无可写主库持续 8 秒才切换，避免主库重启 / 短暂抖动时误切
+      CHECK_INTERVAL: "2"
+      FAILOVER_AFTER: "${PG_FAILOVER_AFTER:-8}"
+      TZ: Asia/Shanghai
+    volumes:
+      - ./ha/postgres:/ha:ro
+
+  # ---------------------------------------------------------------- Kafka
+  kafka:
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 1
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://${HA_NET_PREFIX:-172.28.0}.41:9092,EXTERNAL://${KAFKA_EXTERNAL_HOST:-localhost}:${KAFKA_EXTERNAL_PORT:-9094}
+    networks:
+      default: { ipv4_address: "${HA_NET_PREFIX:-172.28.0}.41" }
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 18
+    volumes:
+      - kafka-1-data:/var/lib/kafka/data
+
+  kafka-2:
+    <<: *kafka-node
+    container_name: hmdp-kafka-2
+    ports: ["${KAFKA_EXTERNAL_PORT_2:-9095}:9094"]
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 2
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://${HA_NET_PREFIX:-172.28.0}.42:9092,EXTERNAL://${KAFKA_EXTERNAL_HOST:-localhost}:${KAFKA_EXTERNAL_PORT_2:-9095}
+    networks:
+      default: { ipv4_address: "${HA_NET_PREFIX:-172.28.0}.42" }
+    volumes:
+      - kafka-2-data:/var/lib/kafka/data
+
+  kafka-3:
+    <<: *kafka-node
+    container_name: hmdp-kafka-3
+    ports: ["${KAFKA_EXTERNAL_PORT_3:-9096}:9094"]
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 3
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://${HA_NET_PREFIX:-172.28.0}.43:9092,EXTERNAL://${KAFKA_EXTERNAL_HOST:-localhost}:${KAFKA_EXTERNAL_PORT_3:-9096}
+    networks:
+      default: { ipv4_address: "${HA_NET_PREFIX:-172.28.0}.43" }
+    volumes:
+      - kafka-3-data:/var/lib/kafka/data
+
+  # ---------------------------------------------------------------- 应用
+  user-service:
+    environment: *ha-app-env
+    depends_on: *ha-app-deps
+  shop-service:
+    environment: *ha-app-env
+    depends_on: *ha-app-deps
+  blog-service:
+    environment: *ha-app-env
+    depends_on: *ha-app-deps
+  seckill-service:
+    environment: *ha-app-env
+    depends_on: *ha-app-deps
+
+volumes:
+  redis-replica-1-data:
+    name: hmdp-redis-replica-1-data
+  redis-replica-2-data:
+    name: hmdp-redis-replica-2-data
+  redis-sentinel-1-data:
+    name: hmdp-redis-sentinel-1-data
+  redis-sentinel-2-data:
+    name: hmdp-redis-sentinel-2-data
+  redis-sentinel-3-data:
+    name: hmdp-redis-sentinel-3-data
+  postgres-replica-data:
+    name: hmdp-pg16-replica-data
+  kafka-1-data:
+    name: hmdp-ha-kafka-1-data
+  kafka-2-data:
+    name: hmdp-ha-kafka-2-data
+  kafka-3-data:
+    name: hmdp-ha-kafka-3-data
+
+# 固定子网：.10–.127 留给有固定 IP 的节点，其余容器从 .128 起动态分配，互不冲突。
+# 与本机已有网段冲突时用 HA_NET_PREFIX（如 172.29.0）整体换一个 /24。
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${HA_NET_PREFIX:-172.28.0}.0/24
+          ip_range: ${HA_NET_PREFIX:-172.28.0}.128/25

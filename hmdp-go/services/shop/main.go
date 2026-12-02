@@ -13,6 +13,7 @@ import (
 	"hmdp/pkg/infra"
 	"hmdp/pkg/localcache"
 	"hmdp/pkg/redislock"
+	"hmdp/pkg/telemetry"
 	"hmdp/pkg/web"
 )
 
@@ -29,6 +30,7 @@ func main() {
 func run() error {
 	ctx, stop := web.SignalContext()
 	defer stop()
+	defer telemetry.Init(ctx, app)()
 
 	poolMax := config.Int("DB_POOL_MAX", 20)
 	db, err := infra.NewPG(ctx, poolMax)

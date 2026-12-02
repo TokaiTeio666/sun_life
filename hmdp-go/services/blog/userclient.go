@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+
 	"hmdp/pkg/common"
 )
 
@@ -25,11 +27,12 @@ func newUserClient(base string) *userClient {
 		base: strings.TrimRight(base, "/"),
 		http: &http.Client{
 			Timeout: 2 * time.Second,
-			Transport: &http.Transport{
+			// otelhttp：发出 client span 并在请求头写入 traceparent，user-service 的 span 接在同一条链路上
+			Transport: otelhttp.NewTransport(&http.Transport{
 				MaxIdleConns:        100,
 				MaxIdleConnsPerHost: 100,
 				IdleConnTimeout:     90 * time.Second,
-			},
+			}),
 		},
 	}
 }

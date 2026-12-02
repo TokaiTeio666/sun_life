@@ -9,14 +9,13 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/segmentio/kafka-go"
-
 	"hmdp/pkg/config"
 	"hmdp/pkg/infra"
 	"hmdp/pkg/kafkax"
 	"hmdp/pkg/keys"
 	"hmdp/pkg/localcache"
 	"hmdp/pkg/redislock"
+	"hmdp/pkg/telemetry"
 	"hmdp/pkg/web"
 )
 
@@ -33,6 +32,7 @@ func main() {
 func run() error {
 	ctx, stop := web.SignalContext()
 	defer stop()
+	defer telemetry.Init(ctx, app)()
 
 	db, err := infra.NewPG(ctx, 20)
 	if err != nil {
@@ -46,9 +46,7 @@ func run() error {
 	defer rdb.Close()
 
 	brokers := kafkax.Brokers()
-	if err := kafkax.EnsureTopics(ctx, brokers, kafka.TopicConfig{
-		Topic: keys.BlogPublishedTopic, NumPartitions: config.Int("FEED_PARTITIONS", 3), ReplicationFactor: 1,
-	}); err != nil {
+	if err := kafkax.EnsureTopics(ctx, brokers, kafkax.Topic(keys.BlogPublishedTopic, config.Int("FEED_PARTITIONS", 3))); err != nil {
 		return err
 	}
 	writer := kafkax.NewAsyncWriter(brokers, keys.BlogPublishedTopic, feedWriteCompletion)

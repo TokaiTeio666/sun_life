@@ -200,7 +200,8 @@ def main():
     # 超时关单：把 user2 的订单创建时间改到 1 小时前，等定时任务关单并回补库存
     sql(f"UPDATE tb_voucher_order SET create_time = LOCALTIMESTAMP - interval '1 hour' WHERE voucher_id = {vid} AND status = 1")
     st = ""
-    for _ in range(30):
+    # 关单任务每 60s 扫一轮（ORDER_TIMEOUT_SCAN_MS），要等满一个周期加余量，否则任务刚跑完时会误报失败
+    for _ in range(160):
         st = sql(f"SELECT status FROM tb_voucher_order WHERE voucher_id = {vid} AND user_id = {u2}")
         if st == "4":
             break

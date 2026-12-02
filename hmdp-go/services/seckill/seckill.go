@@ -16,6 +16,7 @@ import (
 	"github.com/segmentio/kafka-go"
 
 	"hmdp/pkg/common"
+	"hmdp/pkg/kafkax"
 	"hmdp/pkg/keys"
 	"hmdp/pkg/localcache"
 	"hmdp/pkg/web"
@@ -133,9 +134,11 @@ func (s *seckillService) seckill(_ http.ResponseWriter, r *http.Request) (*commo
 	// 异步发送订单消息（acks=all）；发送失败在 completion 回调里回滚 Lua 扣减
 	payload, _ := json.Marshal(SeckillOrderMessage{ID: orderID, UserID: userID, VoucherID: voucherID})
 	msg := kafka.Message{Key: []byte(strconv.FormatInt(userID, 10)), Value: payload}
-	if err := s.writer.WriteMessages(context.WithoutCancel(ctx), msg); err != nil {
+	pctx, span := kafkax.StartProduce(ctx, keys.SeckillOrderTopic, &msg)
+	if err := s.writer.WriteMessages(context.WithoutCancel(pctx), msg); err != nil {
 		s.onSendFailure([]kafka.Message{msg}, err)
 	}
+	span.End()
 	// 立即返回订单 id，前端轮询 /voucher-order/status/{orderId}
 	return common.OK(orderID), nil
 }
@@ -159,10 +162,18 @@ func (s *seckillService) onSendFailure(msgs []kafka.Message, sendErr error) {
 		}
 		sendFailures.WithLabelValues("ok").Inc()
 		s.clearSoldOut(ctx, o.VoucherID)
+		// 接口已经把订单号返回给用户：标记下单失败，前端轮询拿到 -1 后提示「下单失败，请重试」，
+		// 而不是一直显示排队中（库存与一人一单标记已退回，用户可以重新抢购）
+		if err := s.rdb.Set(ctx, keys.OrderStatusKey+strconv.FormatInt(o.ID, 10), orderStatusFailed, keys.OrderStatusTTL).Err(); err != nil {
+			slog.Warn("写下单失败状态失败", "orderId", o.ID, "err", err)
+		}
 	}
 }
 
-// queryOrderStatus 0 = 订单尚未创建（消息排队中）；1 未支付；2 已支付；3 已核销；4 已取消；5 退款中；6 已退款。
+// orderStatusFailed 订单消息最终没发出去、已回滚库存（只存在于 Redis 状态缓存，不落库）。
+const orderStatusFailed = -1
+
+// queryOrderStatus -1 = 下单失败（库存已退回，可重新抢购）；0 = 订单尚未创建（消息排队中）；1 未支付；2 已支付；3 已核销；4 已取消；5 退款中；6 已退款。
 func (s *seckillService) queryOrderStatus(_ http.ResponseWriter, r *http.Request) (*common.Result, error) {
 	ctx := r.Context()
 	orderID, err := web.PathInt64(r, "orderId")

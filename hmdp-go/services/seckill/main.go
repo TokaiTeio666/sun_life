@@ -10,14 +10,13 @@ import (
 	"os"
 	"strconv"
 
-	"github.com/segmentio/kafka-go"
-
 	"hmdp/pkg/config"
 	"hmdp/pkg/infra"
 	"hmdp/pkg/kafkax"
 	"hmdp/pkg/keys"
 	"hmdp/pkg/localcache"
 	"hmdp/pkg/redislock"
+	"hmdp/pkg/telemetry"
 	"hmdp/pkg/web"
 )
 
@@ -34,6 +33,7 @@ func main() {
 func run() error {
 	ctx, stop := web.SignalContext()
 	defer stop()
+	defer telemetry.Init(ctx, app)()
 
 	db, err := infra.NewPG(ctx, 20)
 	if err != nil {
@@ -48,8 +48,8 @@ func run() error {
 
 	brokers := kafkax.Brokers()
 	if err := kafkax.EnsureTopics(ctx, brokers,
-		kafka.TopicConfig{Topic: keys.SeckillOrderTopic, NumPartitions: config.Int("SECKILL_PARTITIONS", 12), ReplicationFactor: 1},
-		kafka.TopicConfig{Topic: keys.SeckillOrderDLTTopic, NumPartitions: 1, ReplicationFactor: 1},
+		kafkax.Topic(keys.SeckillOrderTopic, config.Int("SECKILL_PARTITIONS", 12)),
+		kafkax.Topic(keys.SeckillOrderDLTTopic, 1),
 	); err != nil {
 		return err
 	}

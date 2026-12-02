@@ -12,19 +12,19 @@ docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.monitoring.
 # 再加容器级 CPU / 内存（cAdvisor，需要 Linux 或 Docker Desktop 的 WSL2 后端）
 docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.monitoring.yml --profile resources up -d
 
-# 排查慢接口时再叠加链路追踪（SkyWalking；做拐点压测时不要开，agent 有开销）
+# 排查慢接口时再叠加链路追踪（OpenTelemetry → Jaeger；做拐点压测时不要开，或把 OTEL_SAMPLE_RATIO 调小）
 docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.monitoring.yml \
-               -f deploy/docker-compose.tracing.yml up -d
+               -f deploy/docker-compose.tracing.yml up -d --build
 ```
 
 | 入口 | 地址 | 说明 |
 | --- | --- | --- |
 | Grafana | http://localhost:3000 | admin / `GRAFANA_ADMIN_PASSWORD`（默认 admin），首页即「sun_life 总览（容量基线）」 |
 | Prometheus | http://localhost:9090 | Status → Targets 看抓取状态；Alerts 看告警 |
-| SkyWalking UI | http://localhost:8088 | 仅叠加 tracing 编排时存在 |
+| Jaeger UI | http://localhost:16686 | 仅叠加 tracing 编排时存在 |
 | 应用指标 | `app:9081/actuator/prometheus` | **只在容器网络内可达** |
 
-端口都可在 `deploy/.env` 中用 `GRAFANA_PORT`、`PROMETHEUS_PORT`、`SKYWALKING_UI_PORT` 覆盖。
+端口都可在 `deploy/.env` 中用 `GRAFANA_PORT`、`PROMETHEUS_PORT`、`JAEGER_UI_PORT` 覆盖。
 
 ### 安全：/actuator 不对外
 
@@ -40,7 +40,7 @@ docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.monitoring.
 | Redis | redis_exporter | ops/s、主线程 CPU、内存、命中率、慢查询、连接数、`seckill:order:*` 集合大小 |
 | PostgreSQL | postgres-exporter（:9187，开启 `stat_statements` 采集器 + `deploy/monitoring/postgres-exporter/queries.yaml` 自定义查询）+ 慢语句日志 | TPS（`pg_stat_database_xact_*`）、元组读写、连接数（`pg_stat_database_numbackends` / `pg_conn_limit_max_connections`）、活跃会话（`pg_activity_active_backends`）、锁等待会话（`pg_lock_waiting_sessions`）、死锁、最长活跃语句（`pg_activity_max_active_seconds`）、Top SQL（`pg_stat_statements_*`） |
 | Kafka | kafka-exporter | 每个分区的 offset（流入速率）、消费组 lag、DLT 消息数 |
-| 链路 | SkyWalking agent | 单个请求在 Redis / PostgreSQL / Kafka 各段的耗时 |
+| 链路 | OpenTelemetry（`hmdp-go/pkg/telemetry`）→ Jaeger | 单个请求在各服务、每条 SQL、每个 Redis 命令上的耗时；Kafka 生产 → 消费串在同一条链路（见 [high-availability.md](high-availability.md)） |
 | 业务 | 自定义 Micrometer（`com.hmdp.metrics`） | 见下表 |
 
 > **虚拟线程下的线程指标**：应用默认用 JDK 21 虚拟线程处理请求（`VIRTUAL_THREADS=false` 可关闭），这时 Tomcat 没有线程池，
@@ -102,7 +102,7 @@ docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.monitoring.
 | 告警 | 级别 | 先看什么 | 处理 |
 | --- | --- | --- | --- |
 | AppInstanceDown | P0 | `docker compose ps`、该实例日志 | nginx 已自动摘除；确认剩余副本 QPS 未超安全容量，不够就先扩副本 |
-| HighErrorRate | P1 | RED 面板定位接口 → 日志 / SkyWalking | 下游故障按对应存储告警处理；发布引起的直接回滚 |
+| HighErrorRate | P1 | RED 面板定位接口 → 日志里的 `traceId` → Jaeger | 下游故障按对应存储告警处理；发布引起的直接回滚 |
 | HighP99Latency | P1 | 同时段 Hikari pending、Redis CPU、PG 锁等待 | 找到先饱和的组件；临时手段：扩副本、网关限流 |
 | HikariPoolPending | P1 | PG 慢语句 / 锁等待、Hikari 获取耗时 | DB 慢就先查 SQL；DB 不慢而池小，按 `副本数 × 池 < max_connections` 调 `DB_POOL_MAX` |
 | OverloadShedding | P1 | `reason` 标签、PG 慢语句、缓存命中率 | `db_gate`：回源并发超过许可数，先查 DB 为什么慢 / 缓存为什么没命中；`db_conn_timeout`：没走并发闸的接口在等连接。确认是容量不足再扩副本或调 `DB_GATE_PERMITS` |
@@ -114,7 +114,7 @@ docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.monitoring.
 | SeckillDeadLetter | P1 | 应用日志「秒杀订单进入死信」 | 看失败原因，修复后从 DLT 重放 |
 | SeckillSendRollbackFailed | P0 | 应用日志「库存回滚失败」 | 按日志里的 voucherId / userId 人工对账 |
 | SeckillDbStockShort | P1 | 库存面板 | Redis 库存比 DB 多（如手工改过 DB），以 DB 为准重设 Redis |
-| RedisDown / PostgresDown | P0 | 容器状态、宿主机资源 | 恢复服务；阶段 3-2 批次 C/D 之前它们都是单点 |
+| RedisDown / PostgresDown | P0 | 容器状态、宿主机资源 | 单节点部署：恢复服务。HA 部署（`docker-compose.ha.yml`）：已自动切换，确认新主正常、旧节点已重新加入，见 [high-availability.md](high-availability.md) |
 | RedisCpuHigh | P1 | 命令耗时 Top、慢查询 | 单线程上限：先减命令数（登录态本地缓存、售罄标记），再考虑 Cluster |
 | RedisMemoryHigh / RedisBigKey | P2 | `redis_key_size` | 清理过期活动的 `seckill:order:*`；大 key 分桶 |
 | PostgresConnectionsHigh | P1 | 副本数 × `DB_POOL_MAX` | PG 每个连接一个进程，优先调小池；确需更多连接再调 `PG_MAX_CONNECTIONS` 或加 PgBouncer（transaction 模式），再扩副本 |

@@ -17,6 +17,8 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/segmentio/kafka-go"
 
+	"hmdp/pkg/infra"
+	"hmdp/pkg/kafkax"
 	"hmdp/pkg/keys"
 	"hmdp/pkg/localcache"
 )
@@ -80,9 +82,10 @@ func (f *feedService) Publish(ctx context.Context, blogID, authorID int64) error
 	}
 	payload, _ := json.Marshal(BlogPublishedMessage{BlogID: blogID, UserID: authorID, PublishedAt: publishedAt})
 	// 异步发送：失败在 completion 回调里记录（大 V 的笔记仍能被拉取到，普通作者的粉丝收不到这一条）
-	return f.writer.WriteMessages(context.WithoutCancel(ctx), kafka.Message{
-		Key: []byte(strconv.FormatInt(authorID, 10)), Value: payload,
-	})
+	msg := kafka.Message{Key: []byte(strconv.FormatInt(authorID, 10)), Value: payload}
+	pctx, span := kafkax.StartProduce(ctx, keys.BlogPublishedTopic, &msg)
+	defer span.End()
+	return f.writer.WriteMessages(context.WithoutCancel(pctx), msg)
 }
 
 func feedWriteCompletion(msgs []kafka.Message, err error) {
@@ -203,7 +206,9 @@ func (f *feedService) consume(ctx context.Context, r *kafka.Reader) {
 		if err := json.Unmarshal(m.Value, &msg); err != nil || msg.BlogID == 0 || msg.UserID == 0 || msg.PublishedAt == 0 {
 			slog.Error("非法笔记发布消息，跳过", "value", string(m.Value))
 		} else {
-			f.fanOutWithRetry(ctx, m, msg)
+			mctx, span := kafkax.StartConsume(ctx, &m, keys.FeedFanoutGroup)
+			f.fanOutWithRetry(mctx, m, msg)
+			span.End()
 		}
 		if err := r.CommitMessages(ctx, m); err != nil && ctx.Err() == nil {
 			slog.Warn("提交 Feed 消息位点失败", "err", err)
@@ -213,16 +218,23 @@ func (f *feedService) consume(ctx context.Context, r *kafka.Reader) {
 
 func (f *feedService) fanOutWithRetry(ctx context.Context, m kafka.Message, msg BlogPublishedMessage) {
 	var err error
-	for attempt := 0; attempt <= 3; attempt++ {
-		if attempt > 0 {
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(time.Second):
-			}
-		}
+	backoff := 200 * time.Millisecond
+	for attempt := 0; ; {
 		if err = f.FanOut(ctx, msg); err == nil {
 			return
+		}
+		wait := time.Second
+		if infra.IsUnavailable(err) {
+			// PG / Redis 主从切换中：原地等待，不计入重试次数，避免切换期间发的笔记被跳过
+			slog.Warn("Feed 分发时存储暂不可用，等待后重试", "backoff", backoff, "err", err)
+			wait, backoff = backoff, min(backoff*2, 5*time.Second)
+		} else if attempt++; attempt > 3 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
 		}
 	}
 	feedFailure.WithLabelValues("fanout").Inc()

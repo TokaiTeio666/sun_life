@@ -11,8 +11,13 @@ import (
 	"time"
 
 	"github.com/segmentio/kafka-go"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 
 	"hmdp/pkg/config"
+	"hmdp/pkg/telemetry"
 )
 
 // Brokers KAFKA_BROKERS（逗号分隔），默认 127.0.0.1:9092。
@@ -20,13 +25,27 @@ func Brokers() []string {
 	return config.List("KAFKA_BROKERS", "127.0.0.1:9092")
 }
 
+// ReplicationFactor 新建主题的副本因子 KAFKA_REPLICATION_FACTOR（默认 1 = 单节点开发环境）。
+// 高可用部署（3 broker）设为 3，并在 broker 上配 min.insync.replicas=2：
+// 配合生产者 acks=all，一条消息至少写进 2 个副本才算成功，任意 1 个 broker 宕机既不丢消息也不停写。
+func ReplicationFactor() int {
+	return config.Int("KAFKA_REPLICATION_FACTOR", 1)
+}
+
+// Topic 按 KAFKA_REPLICATION_FACTOR 生成主题配置。
+func Topic(name string, partitions int) kafka.TopicConfig {
+	return kafka.TopicConfig{Topic: name, NumPartitions: partitions, ReplicationFactor: ReplicationFactor()}
+}
+
 // EnsureTopics 创建不存在的主题（已存在则忽略）。分区只能增不能减，已有主题不调整。
-// Kafka 启动较慢时最多重试 30 秒。
+// 依次尝试每个 broker（某个 broker 宕机不影响启动）；Kafka 启动较慢时最多重试 30 秒。
 func EnsureTopics(ctx context.Context, brokers []string, topics ...kafka.TopicConfig) error {
 	var lastErr error
 	for attempt := 0; attempt < 15; attempt++ {
-		if lastErr = createTopics(brokers[0], topics); lastErr == nil {
-			return nil
+		for _, b := range brokers {
+			if lastErr = createTopics(b, topics); lastErr == nil {
+				return nil
+			}
 		}
 		slog.Warn("创建 Kafka 主题失败，稍后重试", "err", lastErr)
 		select {
@@ -61,33 +80,46 @@ func createTopics(broker string, topics []kafka.TopicConfig) error {
 	return nil
 }
 
+// 发送重试：broker 宕机后，KRaft 要等 broker.session.timeout.ms（默认 9s）才判定下线并把分区 leader
+// 切到其他副本，这期间发往该 leader 的请求都会失败。重试 10 次、退避 200ms→2s，总计约 15 秒，
+// 覆盖一次 broker 故障切换，避免切换窗口内的消息被当作发送失败回滚。
+const (
+	writeMaxAttempts = 10
+	writeBackoffMin  = 200 * time.Millisecond
+	writeBackoffMax  = 2 * time.Second
+)
+
 // NewAsyncWriter 异步生产者：acks=all，按 key 哈希分区（同一 key 进同一分区），
 // 5ms 攒批（对应 linger.ms=5）。发送结果通过 completion 回调返回（失败时由调用方补偿）。
 func NewAsyncWriter(brokers []string, topic string, completion func(msgs []kafka.Message, err error)) *kafka.Writer {
 	return &kafka.Writer{
-		Addr:         kafka.TCP(brokers...),
-		Topic:        topic,
-		Balancer:     &kafka.Hash{},
-		RequiredAcks: kafka.RequireAll,
-		Async:        true,
-		BatchTimeout: 5 * time.Millisecond,
-		BatchSize:    500,
-		MaxAttempts:  3,
-		WriteTimeout: 5 * time.Second,
-		Completion:   completion,
+		Addr:            kafka.TCP(brokers...),
+		Topic:           topic,
+		Balancer:        &kafka.Hash{},
+		RequiredAcks:    kafka.RequireAll,
+		Async:           true,
+		BatchTimeout:    5 * time.Millisecond,
+		BatchSize:       500,
+		MaxAttempts:     writeMaxAttempts,
+		WriteBackoffMin: writeBackoffMin,
+		WriteBackoffMax: writeBackoffMax,
+		WriteTimeout:    5 * time.Second,
+		Completion:      completion,
 	}
 }
 
 // NewSyncWriter 同步生产者（死信转发等低频场景）。
 func NewSyncWriter(brokers []string, topic string) *kafka.Writer {
 	return &kafka.Writer{
-		Addr:         kafka.TCP(brokers...),
-		Topic:        topic,
-		Balancer:     &kafka.Hash{},
-		RequiredAcks: kafka.RequireAll,
-		BatchTimeout: time.Millisecond,
-		MaxAttempts:  3,
-		WriteTimeout: 5 * time.Second,
+		Addr:            kafka.TCP(brokers...),
+		Topic:           topic,
+		Balancer:        &kafka.Hash{},
+		RequiredAcks:    kafka.RequireAll,
+		BatchTimeout:    time.Millisecond,
+		MaxAttempts:     writeMaxAttempts,
+		WriteBackoffMin: writeBackoffMin,
+		WriteBackoffMax: writeBackoffMax,
+		WriteTimeout:    5 * time.Second,
 	}
 }
 
@@ -124,3 +156,88 @@ func FetchBatch(ctx context.Context, r *kafka.Reader, max int, linger time.Durat
 	}
 	return batch, nil
 }
+
+// ---------------------------------------------------------------- 链路追踪
+
+// headerCarrier 把 Kafka 消息头适配成 OTel 的 TextMapCarrier（traceparent 随消息传给消费者）。
+type headerCarrier struct{ msg *kafka.Message }
+
+func (c headerCarrier) Get(key string) string {
+	for _, h := range c.msg.Headers {
+		if h.Key == key {
+			return string(h.Value)
+		}
+	}
+	return ""
+}
+
+func (c headerCarrier) Set(key, value string) {
+	for i, h := range c.msg.Headers {
+		if h.Key == key {
+			c.msg.Headers[i].Value = []byte(value)
+			return
+		}
+	}
+	c.msg.Headers = append(c.msg.Headers, kafka.Header{Key: key, Value: []byte(value)})
+}
+
+func (c headerCarrier) Keys() []string {
+	out := make([]string, len(c.msg.Headers))
+	for i, h := range c.msg.Headers {
+		out[i] = h.Key
+	}
+	return out
+}
+
+// StartProduce 开一个 producer span 并把 trace 上下文写进消息头。异步发送时调用方在 WriteMessages 返回后 End。
+// 未启用追踪时 span 为 no-op，消息头里也不会写入任何东西。
+func StartProduce(ctx context.Context, topic string, msg *kafka.Message) (context.Context, trace.Span) {
+	ctx, span := telemetry.Tracer().Start(ctx, topic+" publish",
+		trace.WithSpanKind(trace.SpanKindProducer),
+		trace.WithAttributes(
+			attribute.String("messaging.system", "kafka"),
+			attribute.String("messaging.destination.name", topic),
+			attribute.String("messaging.kafka.message.key", string(msg.Key)),
+		))
+	otel.GetTextMapPropagator().Inject(ctx, headerCarrier{msg})
+	return ctx, span
+}
+
+// MessageContext 从消息头取出生产者的 trace 上下文。
+func MessageContext(ctx context.Context, msg *kafka.Message) context.Context {
+	return otel.GetTextMapPropagator().Extract(ctx, headerCarrier{msg})
+}
+
+// StartConsume 单条消费：consumer span 作为生产者 span 的子 span，整条链路（HTTP → Kafka → 消费落库）在同一个 trace 里。
+func StartConsume(ctx context.Context, msg *kafka.Message, group string) (context.Context, trace.Span) {
+	return telemetry.Tracer().Start(MessageContext(ctx, msg), msg.Topic+" process",
+		trace.WithSpanKind(trace.SpanKindConsumer),
+		trace.WithAttributes(consumeAttrs(msg.Topic, group,
+			attribute.Int("messaging.kafka.destination.partition", msg.Partition),
+			attribute.Int64("messaging.kafka.message.offset", msg.Offset))...))
+}
+
+// StartConsumeBatch 批量消费：一批一个 span，用 link 关联每条消息的生产者 span
+// （一个批次对应多个上游请求，不能只挂在其中一个 trace 下）。
+func StartConsumeBatch(ctx context.Context, topic, group string, msgs []kafka.Message) (context.Context, trace.Span) {
+	links := make([]trace.Link, 0, len(msgs))
+	for i := range msgs {
+		if sc := trace.SpanContextFromContext(MessageContext(ctx, &msgs[i])); sc.IsValid() {
+			links = append(links, trace.Link{SpanContext: sc})
+		}
+	}
+	return telemetry.Tracer().Start(ctx, topic+" process",
+		trace.WithSpanKind(trace.SpanKindConsumer),
+		trace.WithLinks(links...),
+		trace.WithAttributes(consumeAttrs(topic, group, attribute.Int("messaging.batch.message_count", len(msgs)))...))
+}
+
+func consumeAttrs(topic, group string, extra ...attribute.KeyValue) []attribute.KeyValue {
+	return append([]attribute.KeyValue{
+		attribute.String("messaging.system", "kafka"),
+		attribute.String("messaging.destination.name", topic),
+		attribute.String("messaging.consumer.group.name", group),
+	}, extra...)
+}
+
+var _ propagation.TextMapCarrier = headerCarrier{}

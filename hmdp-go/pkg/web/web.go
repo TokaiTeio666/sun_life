@@ -15,6 +15,9 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 
 	"hmdp/pkg/common"
 	"hmdp/pkg/infra"
@@ -44,21 +47,22 @@ func NewRouter(auth *Auth) *Router {
 
 // Public 无需登录的接口（Java 版 MvcConfig 的 excludePathPatterns）。
 func (rt *Router) Public(pattern string, h Handler) {
-	rt.Mux.Handle(pattern, adapt(h))
+	rt.Mux.Handle(pattern, recordRoute(adapt(h)))
 }
 
 // Login 需要登录的接口：未登录返回 401（与 Java 版 LoginInterceptor 一致）。
 func (rt *Router) Login(pattern string, h Handler) {
-	rt.Mux.Handle(pattern, RequireLogin(adapt(h)))
+	rt.Mux.Handle(pattern, recordRoute(RequireLogin(adapt(h))))
 }
 
-// Handler 返回完整的中间件链：recover → 指标 → 登录态解析 → 路由。
+// Handler 返回完整的中间件链：recover → 链路追踪 → 指标 → 登录态解析 → 路由。
+// otelhttp 读取请求头里的 traceparent（上游服务传来的）开 server span；未启用追踪时是 no-op。
 func (rt *Router) Handler(app string) http.Handler {
 	var h http.Handler = rt.Mux
 	if rt.auth != nil {
 		h = rt.auth.Middleware(h)
 	}
-	return Recover(Metrics(app, h))
+	return Recover(otelhttp.NewHandler(Metrics(app, h), app))
 }
 
 func adapt(h Handler) http.Handler {
@@ -95,10 +99,22 @@ func writeError(w http.ResponseWriter, r *http.Request, err error) {
 	case isOverload(err):
 		// 等 DB 连接超时 / 请求被取消属于过载，返回 503，不打堆栈
 		busy(w, "db_conn_timeout")
+	case infra.IsUnavailable(err):
+		// 存储主从切换中（连接断开、连到只读节点、Redis 尚未选出新主）：返回 503 + Retry-After，客户端稍后重试
+		slog.Warn("存储暂不可用", "method", r.Method, "path", r.URL.Path, "traceId", traceID(r), "err", err)
+		busy(w, "storage_unavailable")
 	default:
-		slog.Error("请求处理失败", "method", r.Method, "path", r.URL.Path, "err", err)
+		slog.Error("请求处理失败", "method", r.Method, "path", r.URL.Path, "traceId", traceID(r), "err", err)
 		WriteJSON(w, http.StatusOK, common.Fail("服务器异常"))
 	}
+}
+
+// traceID 当前请求的 trace id（未启用追踪时为空），写进错误日志，便于从日志跳到 Jaeger 里的整条链路。
+func traceID(r *http.Request) string {
+	if sc := trace.SpanContextFromContext(r.Context()); sc.HasTraceID() {
+		return sc.TraceID().String()
+	}
+	return ""
 }
 
 func busy(w http.ResponseWriter, reason string) {
@@ -150,18 +166,40 @@ func (s *statusRecorder) WriteHeader(code int) {
 	s.ResponseWriter.WriteHeader(code)
 }
 
+// routeKey 指向一个由路由匹配后回填的模板路径。
+// 不能直接读外层 r.Pattern：登录态中间件用 r.WithContext 复制了请求，mux 把 Pattern 写在副本上，
+// 外层看到的是空串（之前带 token 的请求在指标里都被记成 UNKNOWN）。
+type routeKey struct{}
+
+// recordRoute 包在每个注册到 mux 的 handler 外面，把匹配到的路由模板回填给 Metrics。
+func recordRoute(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if p, ok := r.Context().Value(routeKey{}).(*string); ok {
+			*p = r.Pattern
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func Metrics(app string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		route := new(string)
+		r = r.WithContext(context.WithValue(r.Context(), routeKey{}, route))
 		next.ServeHTTP(rec, r)
-		uri := r.Pattern
+		uri := *route
 		if uri == "" {
 			uri = "UNKNOWN"
 		} else if _, path, ok := strings.Cut(uri, " "); ok {
 			uri = path
 		}
 		httpDuration.WithLabelValues(app, r.Method, uri, strconv.Itoa(rec.status)).Observe(time.Since(start).Seconds())
+		// 路由匹配后才知道模板路径：span 名用 "GET /shop/{id}"，同一接口的链路聚合在一起
+		if span := trace.SpanFromContext(r.Context()); span.IsRecording() {
+			span.SetName(r.Method + " " + uri)
+			span.SetAttributes(attribute.String("http.route", uri))
+		}
 	})
 }
 

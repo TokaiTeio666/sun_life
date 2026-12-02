@@ -44,24 +44,30 @@ hmdp-go/
 ├── pkg/
 │   ├── common/            Result 响应体、LocalTime（与 Jackson 的 LocalDateTime 格式一致）
 │   ├── config/            环境变量配置
-│   ├── infra/             PostgreSQL 连接池、Redis 客户端、DB 并发闸
+│   ├── infra/             PostgreSQL 连接池（多主机 DSN）、Redis 客户端（单机 / 哨兵）、DB 并发闸、存储不可用判定
 │   ├── keys/              Redis key 与 Kafka 主题（与 Java 版 RedisConstants / KafkaConstants 一致）
 │   ├── localcache/        进程内 TTL-LRU + Redis Pub/Sub 跨副本失效广播
 │   ├── redislock/         定时任务的分布式锁（SET NX + 续期 + Lua 释放）
-│   ├── kafkax/            建主题、生产者、消费组、批量拉取
-│   └── web/               路由、统一错误映射（过载 503）、登录态、Prometheus 指标、优雅停机
+│   ├── telemetry/         OpenTelemetry 初始化（OTLP 导出，未配置时 no-op）
+│   ├── kafkax/            建主题、生产者、消费组、批量拉取、trace 上下文随消息头传播
+│   └── web/               路由、统一错误映射（过载 / 存储切换 503）、登录态、Prometheus 指标、链路追踪、优雅停机
 ├── services/
 │   ├── user/  shop/  blog/  seckill/
 └── scripts/smoke_test.py  端到端冒烟测试（42 项，全部经网关）
 ```
 
-依赖：pgx v5、go-redis v9、segmentio/kafka-go、prometheus/client_golang、hashicorp/golang-lru。HTTP 路由用标准库（Go 1.22+ 的 `"GET /shop/{id}"` 模式）。
+依赖：pgx v5、go-redis v9、segmentio/kafka-go、prometheus/client_golang、hashicorp/golang-lru、OpenTelemetry（otelhttp / otelpgx / redisotel）。HTTP 路由用标准库（Go 1.22+ 的 `"GET /shop/{id}"` 模式）。
 
 ## 运行
 
 ```bash
 # 一键启动（Go 编译在镜像里完成，本机只需要 Docker）
 docker compose -f deploy/docker-compose.yml up -d --build
+
+# 存储层高可用（Redis 哨兵 + PG 主从 + Kafka 3 broker）与链路追踪（Jaeger :16686），按需叠加
+docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.ha.yml \
+               -f deploy/docker-compose.tracing.yml up -d --build
+python deploy/ha/failover_drill.py    # 故障演练，见 docs/high-availability.md
 
 # 只扩秒杀服务
 docker compose -f deploy/docker-compose.yml up -d --scale seckill-service=3
@@ -93,6 +99,9 @@ REDIS_ADDR=127.0.0.1:6380 KAFKA_BROKERS=127.0.0.1:9094 go run ./services/shop
 | `DB_POOL_MAX` | 20 | 每个服务副本的连接上限；4 服务 × 副本数 × 该值 < PG `max_connections` |
 | `REDIS_ADDR` / `REDIS_POOL_SIZE` | `127.0.0.1:6380` / 50 | |
 | `KAFKA_BROKERS` | `127.0.0.1:9092` | 逗号分隔 |
+| `KAFKA_REPLICATION_FACTOR` | 1 | 新建主题的副本因子；3 broker 部署设 3 |
+| `REDIS_SENTINEL_ADDRS` / `REDIS_MASTER_NAME` | 空 / `mymaster` | 设置后改用哨兵模式（忽略 `REDIS_ADDR`） |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | 空 | 设置后启用链路追踪（OTLP/HTTP，如 `http://jaeger:4318`）；采样用标准变量 `OTEL_TRACES_SAMPLER(_ARG)` |
 | `HTTP_ADDR` / `MGMT_ADDR` | `:809x` / `:909x` | 管理端口提供 `/actuator/prometheus`、`/actuator/health` |
 | `USER_SERVICE_URL` | `http://127.0.0.1:8091` | 仅 blog-service |
 
@@ -107,4 +116,6 @@ REDIS_ADDR=127.0.0.1:6380 KAFKA_BROKERS=127.0.0.1:9094 go run ./services/shop
 - **Kafka 客户端**换成 kafka-go：`acks=all` + 手动提交位点 + 重试 / 死信语义保留；kafka-go 不支持幂等生产者（`enable.idempotence`），重复消息仍由订单主键幂等兜底。分区器是 key 哈希，但哈希函数与 Java 客户端不同，同一个 key 在新老版本里可能落到不同分区，**不要让新老版本同时消费同一主题**。
 - **缓存内容格式**：Redis 里的店铺 / 热门笔记 JSON 由 Go 版重新写入，Java 版写入的旧格式解析失败时按未命中处理并覆盖，无需手动清缓存。
 - **监控**：Prometheus job 名仍为 `hmdp-app`，`http_server_requests_seconds` 与原指标同名，按 `application` 标签区分服务。原告警规则里 `hikaricp_*`、`jvm_*` 两条在 Go 版没有数据，不会触发，可以删除或换成 `go_memstats_*`。
-- **未迁移**：Java 版 SkyWalking 链路追踪（`docker-compose.tracing.yml`）与秒杀库存对账采样（`SeckillStockGapSampler`）。
+- **链路追踪**：Java 版的 SkyWalking agent 换成 OpenTelemetry（`pkg/telemetry`）→ Jaeger，HTTP / pgx / go-redis / 服务间调用 / Kafka 消息头全链路传播，见 [docs/high-availability.md](../docs/high-availability.md)。
+- **存储层高可用**：Redis 哨兵、PG 多主机 DSN（`target_session_attrs=read-write`）、Kafka 副本因子均由环境变量开启，默认仍是单节点；编排见 `deploy/docker-compose.ha.yml`。
+- **未迁移**：秒杀库存对账采样（`SeckillStockGapSampler`）。

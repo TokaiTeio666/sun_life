@@ -307,6 +307,9 @@ deploy\stop.bat   # 或 sh deploy/stop.sh
 > 原理性知识笔记（连接池、拐点与安全容量等）见 [docs/knowledge/](docs/knowledge/README.md)。
 > 监控（Prometheus + Grafana + exporter，Grafana `localhost:3000`）：主编排后追加 `-f deploy/docker-compose.monitoring.yml`，
 > 说明见 [docs/monitoring.md](docs/monitoring.md)。
+> **存储层高可用**（Redis 1 主 2 从 + 3 哨兵、PostgreSQL 主从自动切换、Kafka 3 broker）：追加 `-f deploy/docker-compose.ha.yml`；
+> **链路追踪**（OpenTelemetry → Jaeger `localhost:16686`）：追加 `-f deploy/docker-compose.tracing.yml`。
+> 故障演练 `python deploy/ha/failover_drill.py`，原理与实测见 [docs/high-availability.md](docs/high-availability.md)。
 >
 > **实测记录**（Docker Desktop 4.91 + WSL2 后端）：
 > 一键启动后 5 个服务全部健康；前端 `localhost:8080` 页面可访问，经 `/api` 代理登录 → 秒杀下单 → Kafka
@@ -421,7 +424,10 @@ deploy/                  # docker compose、nginx 网关、监控、建表脚本
       [`docs/capacity-baseline-report.md`](docs/capacity-baseline-report.md)；
 - [x] 超时关单多实例互斥（Redisson 锁，集群内同一时刻只有一个实例执行）；
 - [ ] Lua 扣减成功与 Kafka 投递之间仍存在极小窗口，生产可用 outbox / 本地消息表彻底解决；
-- [x] Docker 一键启动（`deploy/`，PostgreSQL/Redis/Kafka/应用 全容器化）。
+- [x] Docker 一键启动（`deploy/`，PostgreSQL/Redis/Kafka/应用 全容器化）；
+- [x] 存储层高可用：Redis 哨兵、PostgreSQL 主从自动切换、Kafka 3 broker（`deploy/docker-compose.ha.yml`），故障演练 0 丢单，见 [docs/high-availability.md](docs/high-availability.md)；
+- [x] 链路追踪：OpenTelemetry → Jaeger，跨服务与跨 Kafka 的完整链路；
+- [ ] PG 仲裁为单点脚本，生产应换 Patroni + etcd 或云数据库；Go 版尚未迁移库存对账任务（Redis 异步复制在主库宕机时可能丢最后几次扣减）。
 
 ---
 

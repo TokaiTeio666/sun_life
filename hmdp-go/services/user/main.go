@@ -10,6 +10,7 @@ import (
 	"hmdp/pkg/config"
 	"hmdp/pkg/infra"
 	"hmdp/pkg/localcache"
+	"hmdp/pkg/telemetry"
 	"hmdp/pkg/web"
 )
 
@@ -26,6 +27,7 @@ func main() {
 func run() error {
 	ctx, stop := web.SignalContext()
 	defer stop()
+	defer telemetry.Init(ctx, app)()
 
 	db, err := infra.NewPG(ctx, 20)
 	if err != nil {

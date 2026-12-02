@@ -1,7 +1,7 @@
 # sun_life 扩容路线图：用户量增长时怎么办
 
 按用户量 / QPS 逐级演进，每一级先把当前架构用到极限再升级，避免过早引入复杂度。
-阶段 0–2 已在本仓库落地，阶段 3 为方案。
+阶段 0–2 已在本仓库落地；阶段 3 中监控、存储层高可用与链路追踪已落地，其余为方案。
 
 > 2026-11 数据库已由 MySQL 8 迁移到 PostgreSQL 16（见 [behavior-changes.md](behavior-changes.md)）。下文阶段 0–2 的描述保留当时 MySQL 的说法，
 > 索引与连接数约束以 PG 版 `db/hmdp.sql` 和 `max_connections`（默认 100）为准。
@@ -11,7 +11,7 @@
 | 0 | — | 先修正确性 bug，扩容前必须做 | ✅ 已落地 |
 | 1 | 单机 QPS 1–3 万 | 减少每个请求的 IO 次数：索引、批量、pipeline、缓存、连接池 | ✅ 已落地 |
 | 2 | 十万级 QPS | 应用无状态化 + 多副本 + 网关负载均衡与限流 | ✅ 已落地 |
-| 3 | 百万级 QPS / 亿级数据 | 存储层拆分：读写分离、分库分表、集群化、多级缓存 | 🚧 3-1 监控与工具已落地；2026-11-24 完成**本机受控基线**（被测机 = 压测机，只作下限），分机容量基线待有条件时实测；3-2 起为方案 |
+| 3 | 百万级 QPS / 亿级数据 | 存储层拆分：读写分离、分库分表、集群化、多级缓存 | 🚧 3-1 监控与工具已落地；2026-11-24 完成**本机受控基线**（被测机 = 压测机，只作下限），分机容量基线待有条件时实测；2026-12 **存储层高可用（Redis 哨兵 / PG 主从 / Kafka 3 broker）与 OpenTelemetry 链路追踪已落地**，见 [high-availability.md](high-availability.md)；读写分离、分库分表等仍为方案 |
 
 ---
 
@@ -78,8 +78,16 @@ DB 库存 = Redis 库存；约 2000 笔订单只执行了约 83 次库存 UPDATE
 
 ### 3.1 先上监控（拆分的依据）——✅ 已落地，见 [monitoring.md](monitoring.md)；容量基线工具见 [../perf/baseline/README.md](../perf/baseline/README.md)
 - Prometheus + Grafana：JVM、Hikari 活跃连接/等待、Redis 命中率/慢查询、Kafka 消费 lag、MySQL QPS/慢 SQL。
-- SkyWalking 链路追踪定位慢接口。
+- 链路追踪定位慢接口：Java 版用 SkyWalking agent；Go 版改为 OpenTelemetry → Jaeger（✅ 2026-12，见 [high-availability.md](high-availability.md)）。
 - 告警：DLT 有消息、lag 持续增长、Redis 与 DB 库存不一致（定时对账）。
+
+### 3.1.5 存储层高可用 ——✅ 已落地，见 [high-availability.md](high-availability.md)
+拆分之前先消除单点：任一存储节点宕机自动恢复、不丢已确认的数据。
+- **Redis 哨兵**：1 主 2 从 + 3 哨兵（quorum 2），应用通过哨兵发现主库；秒杀 / 点赞 Lua 不用改（Cluster 需要 hash tag，留到单主写能力成为瓶颈时，见 3.3）。
+- **PostgreSQL 主从**：异步流复制 + 仲裁自动提升，多主机 DSN `target_session_attrs=read-write` 自动跟随新主；旧主重启后自动以从库重新加入。
+- **Kafka 3 broker**：副本因子 3、`min.insync.replicas=2`、禁止 unclean 选主（即 3.4 第一条）。
+- **应用配合**：存储切换期间消费者原地等待（不进死信、不跳过），HTTP 返回 503。
+- 故障演练实测：Redis 切换约 6.5s、PG 约 12s、Kafka 单 broker 宕机业务无感；秒杀全程 0 失败、0 丢单。
 
 ### 3.2 数据库
 - **读写分离**：一主多从，ShardingSphere-JDBC 读写分离；写后立即读的场景（下单后查状态）强制走主库或走缓存。
@@ -93,7 +101,7 @@ DB 库存 = Redis 库存；约 2000 笔订单只执行了约 83 次库存 UPDATE
 - **大 key / 热 key**：`seckill:order:{id}` 用户集合随抢购人数增长，可按 userId 分桶；单 key 库存可拆成多段分片库存分散热点。
 
 ### 3.4 消息
-- Kafka 3 broker、副本因子 3、`min.insync.replicas=2`，配合已有的 `acks=all` 才是真正不丢。
+- ✅ Kafka 3 broker、副本因子 3、`min.insync.replicas=2`，配合已有的 `acks=all` 才是真正不丢（2026-12，见 3.1.5）。
 - **Outbox 本地消息表**：解决“Lua 已扣库存、Kafka send 之前进程崩溃”的残余丢单窗口。
 - 超时关单改为延迟队列（RocketMQ 延迟消息 / Redis ZSet 时间轮），取代定时扫表。
 
