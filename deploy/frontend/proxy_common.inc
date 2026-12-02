@@ -1,5 +1,9 @@
 # 公共反向代理配置（被 default.conf 中各 location include）
-proxy_pass http://hmdp_app;
+# 路由表见 nginx.conf 的 map $hmdp_backend；未知路径 404
+if ($hmdp_backend = "") {
+    return 404;
+}
+proxy_pass http://$hmdp_backend;
 proxy_http_version 1.1;
 # 清空 Connection 头，才能复用 upstream keepalive 长连接
 proxy_set_header Connection "";

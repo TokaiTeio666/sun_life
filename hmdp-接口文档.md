@@ -2,7 +2,7 @@
 
 > 用于 Postman 接口配置，基于 
 >
-> `src/main/java/com/hmdp/controller/`
+> `hmdp-go/services/*/`（Go 微服务，经 nginx 网关按路径前缀路由）
 >
 >  源码整理。
 > 生成时间：2026-09-02

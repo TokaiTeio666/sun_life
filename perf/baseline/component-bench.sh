@@ -92,8 +92,8 @@ bench_redis() {
   redis_row "SISMEMBER（是否关注）"       SISMEMBER bench:set 3
 
   local seckill_sha like_sha
-  seckill_sha=$(redis_cli -x SCRIPT LOAD < "$ROOT/src/main/resources/seckill.lua" | tr -d '\r')
-  # 与 BlogServiceImpl.TOGGLE_LIKE_SCRIPT 相同的逻辑；唯一区别是先 tonumber(ARGV[1])：
+  seckill_sha=$(redis_cli -x SCRIPT LOAD < "$ROOT/perf/baseline/seckill.lua" | tr -d '\r')
+  # 与 blog-service 的 toggleLikeScript 相同的逻辑；唯一区别是先 tonumber(ARGV[1])：
   # redis-benchmark 的 __rand_int__ 是补零的 12 位数字，GETBIT 不接受前导零
   like_sha=$(redis_cli SCRIPT LOAD "local uid = tonumber(ARGV[1]) local old = redis.call('getbit', KEYS[1], uid) if old == 0 then redis.call('setbit', KEYS[1], uid, 1) redis.call('zadd', KEYS[2], ARGV[2], uid) redis.call('zremrangebyrank', KEYS[2], tonumber(ARGV[3]), -1) else redis.call('setbit', KEYS[1], uid, 0) redis.call('zrem', KEYS[2], uid) end return old" | tr -d '\r')
 

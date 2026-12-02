@@ -5,7 +5,7 @@
 # 访问：Grafana http://localhost:3000（admin / ${GRAFANA_ADMIN_PASSWORD}）；Prometheus http://localhost:9090
 #
 # 抓取目标：
-#   app 各副本  app:9081/actuator/prometheus（Docker DNS 自动发现所有副本，扩缩容无需改配置）
+#   4 个 Go 服务各副本  {user,shop,blog,seckill}-service:909{1..4}/actuator/prometheus（Docker DNS 自动发现所有副本）
 #   Redis       redis-exporter:9121
 #   PostgreSQL  postgres-exporter:9187
 #   Kafka       kafka-exporter:9308（消费组 lag、DLT 消息数）

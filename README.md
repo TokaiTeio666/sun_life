@@ -2,6 +2,8 @@
 
 > 基于黑马程序员《Spring Boot 实战》课程项目 **hm-dianping** 二次开发。核心改造：秒杀链路从 **Redis Stream 异步下单**升级为 **Kafka 异步下单**（`acks=all` + 幂等生产者 + 手动提交 offset + 重试/DLT）；技术栈升级到 **Java 21（虚拟线程）/ Spring Boot 3 / PostgreSQL 16 / Redis 7 / Kafka 3.7**；补齐**布隆过滤器、TTL 抖动、点赞 BitMap、UV HyperLogLog** 等缓存与统计能力。本项目用于学习与简历展示，**非独立自研项目**，改造与新增部分为本人独立完成。
 
+> **2026-12 · Go 微服务重构**：后端已用 Go 重写并按热点拆成 4 个微服务（user / shop / blog / seckill），nginx 按路径前缀做 API 网关，接口、Redis key、Kafka 消息、表结构与原版一致。`deploy/docker-compose.yml` 现在启动的是 Go 版本；架构、运行方式与差异见 **[hmdp-go/README.md](hmdp-go/README.md)**。下文描述的设计在 Go 版中原样保留；原 Spring Boot 源码（`src/`）已删除，可在 git 历史中查看。
+
 ---
 
 ## 一、项目定位
@@ -315,9 +317,8 @@ deploy\stop.bat   # 或 sh deploy/stop.sh
 
 | 组件 | 要求 |
 | --- | --- |
-| JDK | 17 |
-| Maven | 3.6+ |
-| PostgreSQL | 16，库名 `hmdp`，导入 `src/main/resources/db/hmdp.sql`；`application.yaml` 默认连 `127.0.0.1:5433` |
+| Go | 1.23+（见 [hmdp-go/README.md](hmdp-go/README.md) 的本机运行方式） |
+| PostgreSQL | 16，库名 `hmdp`，导入 `deploy/db/hmdp.sql`；服务默认连 `127.0.0.1:5433`（`PG_DSN`） |
 | Redis | 7.x，默认 `127.0.0.1:6379` |
 | Kafka | 3.7.x，默认 `127.0.0.1:9092` |
 
@@ -394,14 +395,17 @@ jmeter -n -t perf/shop-detail-bench.jmx -JTHREADS=200 -JSERVER_PORT=8081 `
 ### 7.2 目录结构
 
 ```
-src/main/java/com/hmdp/
-├── controller/    # 接口层
-├── service/       # 业务层（含秒杀改造）
-├── mq/            # Kafka 生产/消费/DLT/超时任务（新增）
-├── utils/         # Redis ID、锁、拦截器、缓存工具类
-├── config/        # Redisson/MyBatis/MVC 配置
-├── entity/ dto/ mapper/
+hmdp-go/
+├── pkg/                 # 公共库：配置、DB/Redis、本地缓存与失效广播、分布式锁、Kafka、HTTP 层
+└── services/
+    ├── user/            # user-service：登录、用户信息、签到
+    ├── shop/            # shop-service：商铺多级缓存、布隆过滤器、GEO
+    ├── blog/            # blog-service：笔记、点赞、关注、Feed、上传
+    └── seckill/         # seckill-service：优惠券、秒杀、Kafka 异步下单、超时关单
+deploy/                  # docker compose、nginx 网关、监控、建表脚本 db/hmdp.sql
 ```
+
+> 上文 Java 类名（`*ServiceImpl`、`LikeCountFlusher` 等）描述的是重构前的 Spring Boot 实现，已从仓库删除（见 git 历史），对应的 Go 实现在 `hmdp-go/services/` 下同名职责的文件里。
 
 ---
 

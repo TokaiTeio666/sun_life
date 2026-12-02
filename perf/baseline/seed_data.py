@@ -361,10 +361,10 @@ class Seeder:
         self.run_step("order", "订单 tb_voucher_order", start, a.orders, sql)
 
     def id_begin_timestamp(self):
-        src = ROOT / "src/main/java/com/hmdp/utils/RedisIdWorker.java"
-        m = re.search(r"BEGIN_TIMESTAMP\s*=\s*(\d+)L", src.read_text(encoding="utf-8")) if src.exists() else None
+        src = ROOT / "hmdp-go/services/seckill/idworker.go"
+        m = re.search(r"beginTimestamp\s*=\s*(\d+)", src.read_text(encoding="utf-8")) if src.exists() else None
         if not m:
-            die(f"读不到 {src} 里的 BEGIN_TIMESTAMP")
+            die(f"读不到 {src} 里的 beginTimestamp")
         return int(m.group(1))
 
     # ---------- Redis 各步 ----------
@@ -456,7 +456,7 @@ class Seeder:
             missing = [f"{t}.{i}" for t, i in needed if (t, i) not in present]
             if missing:
                 die("缺少索引：" + ", ".join(missing) +
-                    "\n  建表脚本 src/main/resources/db/hmdp.sql 里已有这些索引：新建 PG 数据卷会自动执行；\n"
+                    "\n  建表脚本 deploy/db/hmdp.sql 里已有这些索引：新建 PG 数据卷会自动执行；\n"
                     "  已有的库请手工执行其中对应的 CREATE INDEX（或 docker compose down -v 清空数据卷后重建）。\n"
                     "  缺少 uk_user_follow 时 ON CONFLICT DO NOTHING 不会去重，关注数据会出现重复行。")
 
