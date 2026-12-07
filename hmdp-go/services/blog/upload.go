@@ -60,7 +60,7 @@ func (s *uploadService) upload(w http.ResponseWriter, r *http.Request) (*common.
 	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 		return nil, fmt.Errorf("文件上传失败: %w", err)
 	}
-	out, err := os.Create(target)
+	out, err := os.Create(target) //nolint:gosec // G304：target 由 resolve 限定在上传根目录内，文件名为服务端生成的 uuid
 	if err != nil {
 		return nil, fmt.Errorf("文件上传失败: %w", err)
 	}

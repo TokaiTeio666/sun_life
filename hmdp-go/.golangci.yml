@@ -1,0 +1,42 @@
+version: "2"
+
+run:
+  timeout: 5m
+
+linters:
+  default: standard # errcheck, govet, ineffassign, staticcheck, unused
+  enable:
+    - bodyclose     # HTTP 响应体未关闭（userclient 等服务间调用）
+    - rowserrcheck  # pgx rows.Err() 未检查
+    - sqlclosecheck # rows / stmt 未关闭
+    - errorlint     # 用 errors.Is / As 而不是 == 比较错误
+    - gosec
+    - misspell
+  settings:
+    errcheck:
+      exclude-functions:
+        # 尽力而为的清理与 IO：失败无可补救
+        - (io.Closer).Close
+        - (*github.com/segmentio/kafka-go.Reader).Close
+        - (*github.com/segmentio/kafka-go.Writer).Close
+    gosec:
+      excludes:
+        - G104 # 与 errcheck 重复
+        - G115 # int 转换溢出：ID / 计数均在安全范围内，误报多
+        - G301 # 上传目录 0755：共享卷需要被 nginx 容器（不同用户）读取
+        - G404 # math/rand 只用于 TTL 抖动与机器号起点，不涉及安全
+  exclusions:
+    presets:
+      - comments
+      - std-error-handling
+    rules:
+      - path: _test\.go
+        linters: [gosec, errcheck]
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  settings:
+    goimports:
+      local-prefixes: [hmdp]

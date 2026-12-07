@@ -42,7 +42,17 @@ var (
 	timeoutClosed = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "hmdp_order_timeout_closed_total", Help: "超时关闭的未支付订单数",
 	})
+	stockUpdateOrders = promauto.NewHistogram(prometheus.HistogramOpts{
+		Name:    "hmdp_seckill_stock_update_orders",
+		Help:    "批量落库时每条库存 UPDATE 聚合的订单数（越大热点行写越少）",
+		Buckets: []float64{1, 2, 5, 10, 25, 50, 100, 200},
+	})
 )
+
+func init() {
+	ordersCreated.WithLabelValues("batch")
+	ordersCreated.WithLabelValues("single")
+}
 
 type order struct {
 	ID, UserID, VoucherID int64
@@ -89,7 +99,7 @@ func parseOrder(m kafka.Message) (order, error) {
 	if err := json.Unmarshal(m.Value, &msg); err != nil || msg.ID == 0 || msg.UserID == 0 || msg.VoucherID == 0 {
 		return order{}, fmt.Errorf("非法秒杀订单消息: %s", m.Value)
 	}
-	return order{ID: msg.ID, UserID: msg.UserID, VoucherID: msg.VoucherID}, nil
+	return order(msg), nil
 }
 
 // handle 处理一批消息；只有 ctx 被取消（停机）时返回错误，此时调用方不能提交位点。
@@ -180,7 +190,7 @@ func isPermanent(err error) bool { return errors.Is(err, errBadMessage) }
 func (c *orderConsumer) handleOne(ctx context.Context, m kafka.Message) error {
 	o, err := parseOrder(m)
 	if err != nil {
-		return fmt.Errorf("%w: %v", errBadMessage, err)
+		return fmt.Errorf("%w: %w", errBadMessage, err)
 	}
 	err = pgx.BeginFunc(ctx, c.svc.db, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `UPDATE tb_seckill_voucher SET stock = stock - 1 WHERE voucher_id = $1 AND stock > 0`, o.VoucherID)
@@ -268,6 +278,14 @@ func (c *orderConsumer) createBatch(ctx context.Context, orders []order) ([]orde
 	})
 	if err != nil {
 		return nil, err
+	}
+	// 只统计提交成功的批次：每张券一条 UPDATE，聚合了该券的 n 个订单
+	perVoucher := map[int64]int{}
+	for _, o := range created {
+		perVoucher[o.VoucherID]++
+	}
+	for _, n := range perVoucher {
+		stockUpdateOrders.Observe(float64(n))
 	}
 	return created, nil
 }

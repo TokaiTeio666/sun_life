@@ -35,6 +35,14 @@ var (
 	}, []string{"stage"})
 )
 
+// 预热带 label 的指标：没失败过也导出 0 值，看板与告警才查得到。
+func init() {
+	feedFanout.WithLabelValues("true")
+	feedFanout.WithLabelValues("false")
+	feedFailure.WithLabelValues("publish")
+	feedFailure.WithLabelValues("fanout")
+}
+
 // BlogPublishedMessage 主题 blog.published，key = 作者 id。字段与 Java 版一致。
 type BlogPublishedMessage struct {
 	BlogID      int64 `json:"blogId"`

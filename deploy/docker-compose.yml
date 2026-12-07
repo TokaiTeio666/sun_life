@@ -135,7 +135,7 @@ services:
     <<: *go-service
     build:
       context: ../hmdp-go
-      args: { SERVICE: user }
+      args: { SERVICE: user, GOPROXY: "${GOPROXY:-https://goproxy.cn,direct}" }
     expose: ["8091", "9091"]
     environment:
       <<: *go-env
@@ -149,7 +149,7 @@ services:
     <<: *go-service
     build:
       context: ../hmdp-go
-      args: { SERVICE: shop }
+      args: { SERVICE: shop, GOPROXY: "${GOPROXY:-https://goproxy.cn,direct}" }
     expose: ["8092", "9092"]
     environment:
       <<: *go-env
@@ -170,7 +170,7 @@ services:
     <<: *go-service
     build:
       context: ../hmdp-go
-      args: { SERVICE: blog }
+      args: { SERVICE: blog, GOPROXY: "${GOPROXY:-https://goproxy.cn,direct}" }
     expose: ["8093", "9093"]
     # 上传卷可能是 Java 版以 root 创建的，沿用 root 写入
     user: "0"
@@ -204,7 +204,7 @@ services:
     <<: *go-service
     build:
       context: ../hmdp-go
-      args: { SERVICE: seckill }
+      args: { SERVICE: seckill, GOPROXY: "${GOPROXY:-https://goproxy.cn,direct}" }
     expose: ["8094", "9094"]
     environment:
       <<: *go-env

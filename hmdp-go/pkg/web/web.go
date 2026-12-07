@@ -89,6 +89,12 @@ var overloadRejected = promauto.NewCounterVec(prometheus.CounterOpts{
 	Help: "因过载返回 503 的请求数",
 }, []string{"reason"})
 
+func init() {
+	for _, r := range []string{"db_gate", "db_conn_timeout", "storage_unavailable"} {
+		overloadRejected.WithLabelValues(r)
+	}
+}
+
 func writeError(w http.ResponseWriter, r *http.Request, err error) {
 	var bad *BadRequestError
 	switch {
@@ -138,7 +144,7 @@ func Recover(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
 			if v := recover(); v != nil {
-				if v == http.ErrAbortHandler {
+				if err, ok := v.(error); ok && errors.Is(err, http.ErrAbortHandler) {
 					panic(v)
 				}
 				slog.Error("请求处理 panic", "method", r.Method, "path", r.URL.Path, "panic", v)

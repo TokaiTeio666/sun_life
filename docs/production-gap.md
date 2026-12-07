@@ -187,6 +187,7 @@
 | 文档存在漂移 | 误导排查 | 文档随代码评审更新，关键指标以代码为准 |
 
 > 已知漂移示例：`docs/monitoring.md` 仍描述 JVM / Hikari / Tomcat / Micrometer 指标，Go 版已不存在这些指标，需按 `hmdp-go/pkg/web` 与 Prometheus 规则重写。
+> （2026-12-07 已在 S0 修正：monitoring.md、告警规则、Grafana 面板对齐 Go 版指标，并由 `hmdp-go/scripts/check_rules.py` 在 CI 中防止再次漂移。）
 
 ### 4.6 工程化与发布
 
@@ -280,7 +281,7 @@
 | Go 微服务架构与差异 | [hmdp-go/README.md](../hmdp-go/README.md) |
 | 存储层高可用与故障演练 | [high-availability.md](high-availability.md) |
 | 扩容路线（阶段 0–3） | [scaling-roadmap.md](scaling-roadmap.md) |
-| 监控与业务指标 | [monitoring.md](monitoring.md)（注：部分内容仍为 Java 版，需更新） |
+| 监控与业务指标 | [monitoring.md](monitoring.md) |
 | 行为变更与取舍 | [behavior-changes.md](behavior-changes.md) |
 | 已解决问题与根因 | [solved-problems.md](solved-problems.md) |
 | 容量基线实测 | [capacity-baseline-report.md](capacity-baseline-report.md) |

@@ -31,6 +31,15 @@ var (
 	}, []string{"rollback"})
 )
 
+// 预热带 label 的指标：没出现过的结果也导出 0 值，告警规则（如 rollback="failed"）与看板才查得到。
+func init() {
+	for _, r := range []string{"success", "sold_out", "duplicate", "not_started", "ended", "sold_out_flag"} {
+		seckillRequests.WithLabelValues(r)
+	}
+	sendFailures.WithLabelValues("ok")
+	sendFailures.WithLabelValues("failed")
+}
+
 // seckillScript 原子完成活动时间校验 + 库存校验 + 一人一单 + 扣库存。
 // 返回：0 成功；1 库存不足；2 重复下单；3 未开始；4 已结束。与 Java 版 seckill.lua 相同。
 var seckillScript = redis.NewScript(`

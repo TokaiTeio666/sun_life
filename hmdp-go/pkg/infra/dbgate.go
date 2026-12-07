@@ -26,6 +26,9 @@ var (
 	})
 )
 
+// 预热带 label 的指标：未发生过拒绝时也导出 0 值，告警规则与看板能查到时间序列。
+func init() { overloadRejected.WithLabelValues("db_gate") }
+
 // DbGate 回源 DB 的并发闸（与 Java 版 DbGate 相同）：限制「正在查库」的请求总数，
 // 拿不到许可立即返回 ErrBusy，而不是在连接池上排队等到超时。
 // 只用于请求路径上的回源查询；Kafka 消费者与定时任务不经过这里。
