@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"math/rand/v2"
 	"net/http"
+	"os"
 	"strconv"
 
 	"github.com/jackc/pgx/v5"
@@ -26,32 +28,34 @@ var (
 	seckillRequests = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "hmdp_seckill_requests_total", Help: "秒杀请求结果（success / sold_out / duplicate / not_started / ended / sold_out_flag）",
 	}, []string{"result"})
-	sendFailures = promauto.NewCounterVec(prometheus.CounterOpts{
-		Name: "hmdp_seckill_send_failure_total", Help: "订单消息发送失败（rollback=ok 表示库存已回滚）",
-	}, []string{"rollback"})
+	sendFailures = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "hmdp_seckill_send_failure_total", Help: "订单消息异步发送失败次数（不回滚，条目留在 outbox 由 relay 重发）",
+	})
 )
 
-// 预热带 label 的指标：没出现过的结果也导出 0 值，告警规则（如 rollback="failed"）与看板才查得到。
+// 预热带 label 的指标：没出现过的结果也导出 0 值，告警规则与看板才查得到。
 func init() {
 	for _, r := range []string{"success", "sold_out", "duplicate", "not_started", "ended", "sold_out_flag"} {
 		seckillRequests.WithLabelValues(r)
 	}
-	sendFailures.WithLabelValues("ok")
-	sendFailures.WithLabelValues("failed")
 }
 
-// seckillScript 原子完成活动时间校验 + 库存校验 + 一人一单 + 扣库存。
-// 返回：0 成功；1 库存不足；2 重复下单；3 未开始；4 已结束。与 Java 版 seckill.lua 相同。
+// seckillScript 原子完成活动时间校验 + 库存校验 + 一人一单 + 扣库存 + 写 outbox。
+// 返回：0 成功；1 库存不足；2 重复下单；3 未开始；4 已结束。
+//
+// 成功时在同一个脚本里把待发订单写入 seckill:outbox（ZSET，score = 写入时间 ms）：扣减与「待发记录」
+// 要么都在、要么都不在。之后进程在发 Kafka 前崩溃，也会被 relay 从 outbox 里捞出来补发（见 outbox.go）。
+// ARGV：voucherId, userId, orderId
 var seckillScript = redis.NewScript(`
 local voucherId = ARGV[1]
 local userId = ARGV[2]
 local stockKey = 'seckill:stock:' .. voucherId
 local orderKey = 'seckill:order:' .. voucherId
 local timeKey = 'seckill:time:' .. voucherId
+local t = redis.call('time')
+local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
 local times = redis.call('hmget', timeKey, 'begin', 'end')
 if times[1] and times[2] then
-    local t = redis.call('time')
-    local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
     if now < tonumber(times[1]) then return 3 end
     if now > tonumber(times[2]) then return 4 end
 end
@@ -60,12 +64,7 @@ if (not stock or stock <= 0) then return 1 end
 if (redis.call('sismember', orderKey, userId) == 1) then return 2 end
 redis.call('incrby', stockKey, -1)
 redis.call('sadd', orderKey, userId)
-return 0`)
-
-// rollbackScript 消息投递失败时的补偿：回滚库存、移除去重标记。
-var rollbackScript = redis.NewScript(`
-redis.call('incrby', 'seckill:stock:' .. ARGV[1], 1)
-redis.call('srem', 'seckill:order:' .. ARGV[1], ARGV[2])
+redis.call('zadd', 'seckill:outbox', now, ARGV[3] .. ':' .. userId .. ':' .. voucherId)
 return 0`)
 
 // SeckillOrderMessage 主题 seckill.orders，key = userId（同一用户进同一分区、串行消费）。字段与 Java 版一致。
@@ -83,6 +82,9 @@ type seckillService struct {
 	ids     *idWorker
 	writer  *kafka.Writer
 	soldOut *localcache.Cache[int64, struct{}]
+	outbox  outboxConfig
+	// faultExitBeforeSend 故障注入：Lua 成功后按该概率直接退出进程（只在 HMDP_ENV=drill 时非 0）
+	faultExitBeforeSend float64
 }
 
 func (s *seckillService) routes(rt *web.Router) {
@@ -140,46 +142,54 @@ func (s *seckillService) seckill(_ http.ResponseWriter, r *http.Request) (*commo
 		return common.Fail("库存不足"), nil
 	}
 	seckillRequests.WithLabelValues("success").Inc()
-	// 异步发送订单消息（acks=all）；发送失败在 completion 回调里回滚 Lua 扣减
-	payload, _ := json.Marshal(SeckillOrderMessage{ID: orderID, UserID: userID, VoucherID: voucherID})
-	msg := kafka.Message{Key: []byte(strconv.FormatInt(userID, 10)), Value: payload}
+	if s.faultExitBeforeSend > 0 && rand.Float64() < s.faultExitBeforeSend {
+		slog.Error("故障注入：Lua 扣减成功后、发送 Kafka 前退出进程", "orderId", orderID)
+		os.Exit(1)
+	}
+	// 异步发送订单消息（acks=all）；成功后在 completion 回调里移除 outbox 条目，失败留给 relay 重发
+	msg := orderMessage(order{ID: orderID, UserID: userID, VoucherID: voucherID})
 	pctx, span := kafkax.StartProduce(ctx, keys.SeckillOrderTopic, &msg)
 	if err := s.writer.WriteMessages(context.WithoutCancel(pctx), msg); err != nil {
-		s.onSendFailure([]kafka.Message{msg}, err)
+		s.onSendComplete([]kafka.Message{msg}, err)
 	}
 	span.End()
 	// 立即返回订单 id，前端轮询 /voucher-order/status/{orderId}
 	return common.OK(orderID), nil
 }
 
-// onSendFailure 发送失败：回滚 Redis 库存与去重标记，避免「扣了库存却没有订单」。
-func (s *seckillService) onSendFailure(msgs []kafka.Message, sendErr error) {
-	if sendErr == nil {
+func orderMessage(o order) kafka.Message {
+	payload, _ := json.Marshal(SeckillOrderMessage(o))
+	return kafka.Message{Key: []byte(strconv.FormatInt(o.UserID, 10)), Value: payload}
+}
+
+// onSendComplete 异步发送结果回调：成功则批量移除 outbox 条目；失败什么都不回滚。
+//
+// 以前失败时立即回滚 Redis 库存，但「写超时」可能只是 ack 丢了、消息其实已经落盘：回滚 + 订单照常创建
+// 会让 Redis 多出库存。现在失败的条目留在 outbox，由 relay 重发；重发多次仍失败时由 relay 以 DB 主键仲裁作废。
+func (s *seckillService) onSendComplete(msgs []kafka.Message, sendErr error) {
+	if sendErr != nil {
+		sendFailures.Add(float64(len(msgs)))
+		slog.Warn("秒杀订单消息发送失败，留在 outbox 等待重发", "count", len(msgs), "err", sendErr)
 		return
 	}
-	ctx := context.Background()
+	members := make([]any, 0, len(msgs))
 	for _, m := range msgs {
-		var o SeckillOrderMessage
-		if err := json.Unmarshal(m.Value, &o); err != nil {
+		o, err := parseOrder(m)
+		if err != nil {
 			continue
 		}
-		slog.Error("秒杀订单消息发送失败，回滚库存", "voucherId", o.VoucherID, "userId", o.UserID, "orderId", o.ID, "err", sendErr)
-		if err := rollbackScript.Run(ctx, s.rdb, nil, o.VoucherID, o.UserID).Err(); err != nil {
-			sendFailures.WithLabelValues("failed").Inc()
-			slog.Error("库存回滚失败，需人工核对", "voucherId", o.VoucherID, "userId", o.UserID, "orderId", o.ID, "err", err)
-			continue
-		}
-		sendFailures.WithLabelValues("ok").Inc()
-		s.clearSoldOut(ctx, o.VoucherID)
-		// 接口已经把订单号返回给用户：标记下单失败，前端轮询拿到 -1 后提示「下单失败，请重试」，
-		// 而不是一直显示排队中（库存与一人一单标记已退回，用户可以重新抢购）
-		if err := s.rdb.Set(ctx, keys.OrderStatusKey+strconv.FormatInt(o.ID, 10), orderStatusFailed, keys.OrderStatusTTL).Err(); err != nil {
-			slog.Warn("写下单失败状态失败", "orderId", o.ID, "err", err)
-		}
+		members = append(members, outboxMember(o))
+	}
+	if len(members) == 0 {
+		return
+	}
+	// 移除失败也不要紧：relay 会重发一次，消费端主键幂等
+	if err := s.rdb.ZRem(context.Background(), keys.SeckillOutboxKey, members...).Err(); err != nil {
+		slog.Warn("移除 outbox 条目失败，relay 将重复投递（消费端幂等）", "count", len(members), "err", err)
 	}
 }
 
-// orderStatusFailed 订单消息最终没发出去、已回滚库存（只存在于 Redis 状态缓存，不落库）。
+// orderStatusFailed 订单最终没有创建、库存已退回（只存在于 Redis 状态缓存；DB 中对应一条 status=4 的作废订单）。
 const orderStatusFailed = -1
 
 // queryOrderStatus -1 = 下单失败（库存已退回，可重新抢购）；0 = 订单尚未创建（消息排队中）；1 未支付；2 已支付；3 已核销；4 已取消；5 退款中；6 已退款。

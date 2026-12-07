@@ -150,6 +150,7 @@ x-ha-app-env: &ha-app-env
 
 # 应用启动前全部存储节点就绪（主题副本因子 3 需要 3 个 broker 都已注册）
 x-ha-app-deps: &ha-app-deps
+  migrate: { condition: service_completed_successfully }
   postgres: { condition: service_healthy }
   redis-sentinel-1: { condition: service_healthy }
   redis-sentinel-2: { condition: service_healthy }
@@ -300,6 +301,9 @@ services:
       - kafka-3-data:/var/lib/kafka/data
 
   # ---------------------------------------------------------------- 应用
+  migrate:
+    environment:
+      PG_DSN: "postgres://postgres:${POSTGRES_PASSWORD:-123456}@${HA_NET_PREFIX:-172.28.0}.31:5432,${HA_NET_PREFIX:-172.28.0}.32:5432/hmdp?sslmode=disable&target_session_attrs=read-write&connect_timeout=3"
   user-service:
     environment: *ha-app-env
     depends_on: *ha-app-deps

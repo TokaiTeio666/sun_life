@@ -85,20 +85,24 @@ groups:
   # ---------------- 秒杀链路（数据正确性） ----------------
   - name: hmdp-seckill
     rules:
+      # gap = DB 库存 − Redis 库存 − outbox 中该券条目数（seckill 服务每 15s 对账一次，见 services/seckill/reconcile.go）
       - alert: SeckillOversellRisk
         expr: min by (voucher) (hmdp_seckill_stock_gap) < 0
         for: 1m
         labels: {severity: P0}
         annotations:
           summary: "券 {{ $labels.voucher }} DB 库存低于 Redis 库存（差值 {{ $value }}），存在超卖风险"
+          description: "Redis 丢了扣减（哨兵切换异步复制丢写等），多出的库存会被再次卖出，靠 DB 的 stock >= n 条件兜底。"
+          runbook_url: "https://github.com/TokaiTeio666/sun_life/blob/master/docs/runbook/seckill-stock-gap.md"
 
       - alert: SeckillStockGapNotConverging
-        # lag 已清零但 DB 仍比 Redis 多：有订单在 Lua 扣减后丢失（发送失败未回滚、进程崩溃）
-        expr: max by (voucher) (hmdp_seckill_stock_gap) > 0 and on() (hmdp:seckill_lag:sum == 0)
+        # Kafka 无积压、outbox 无该券条目，但 DB 仍比 Redis 多：有扣减丢了订单
+        expr: max by (voucher) (hmdp_seckill_stock_gap) > 0 and on() (max(hmdp_seckill_consumer_lag) == 0)
         for: 5m
         labels: {severity: P1}
         annotations:
           summary: "券 {{ $labels.voucher }} Kafka 无积压但库存差值为 {{ $value }}，需对账"
+          runbook_url: "https://github.com/TokaiTeio666/sun_life/blob/master/docs/runbook/seckill-stock-gap.md"
 
       - alert: SeckillConsumerLagGrowing
         expr: hmdp:seckill_lag:sum > 1000 and deriv(hmdp:seckill_lag:sum[2m]) > 0
@@ -114,11 +118,30 @@ groups:
         annotations:
           summary: "5 分钟内有 {{ $value }} 条秒杀订单进入死信"
 
-      - alert: SeckillSendRollbackFailed
-        expr: sum(increase(hmdp_seckill_send_failure_total{rollback="failed"}[5m])) > 0
-        labels: {severity: P0}
+      # outbox：Lua 扣减成功但订单消息还没确认投递的条目（services/seckill/outbox.go）
+      - alert: SeckillOutboxStuck
+        expr: max(hmdp_seckill_outbox_oldest_seconds) > 60
+        for: 2m
+        labels: {severity: P1}
         annotations:
-          summary: "订单消息发送失败且 Redis 库存回滚失败，需人工对账"
+          summary: "秒杀 outbox 最老条目已滞留 {{ $value | humanizeDuration }}，Kafka 可能不可写"
+          description: "用户看到「排队中」。超过 SECKILL_OUTBOX_GIVEUP_SECONDS（默认 5 分钟）的订单会被作废并回补库存。"
+          runbook_url: "https://github.com/TokaiTeio666/sun_life/blob/master/docs/runbook/seckill-outbox-stuck.md"
+
+      - alert: SeckillOrdersVoided
+        expr: sum(increase(hmdp_seckill_outbox_voided_total{result="voided"}[10m])) > 0
+        labels: {severity: P2}
+        annotations:
+          summary: "10 分钟内有 {{ $value }} 笔秒杀订单因长时间无法投递被作废"
+          description: "库存已回补、用户被告知下单失败。查 Kafka 不可用的原因与时长。"
+          runbook_url: "https://github.com/TokaiTeio666/sun_life/blob/master/docs/runbook/seckill-outbox-stuck.md"
+
+      - alert: SeckillReconcileFailing
+        expr: sum(increase(hmdp_seckill_reconcile_errors_total[5m])) > 10
+        for: 5m
+        labels: {severity: P2}
+        annotations:
+          summary: "库存对账持续失败，stock_gap 指标可能已失真"
 
       - alert: SeckillDbStockShort
         expr: sum(increase(hmdp_seckill_db_stock_short_total[5m])) > 0

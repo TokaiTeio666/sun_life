@@ -5,21 +5,24 @@ package keys
 import "time"
 
 const (
-	LoginCodeKey          = "login:code:"
-	LoginCodeTTL          = 2 * time.Minute
-	LoginUserKey          = "login:token:"
-	LoginUserTTL          = 36000 * time.Minute
-	LoginRefreshAtField   = "refreshAt"
-	LoginRefreshInterval  = 30 * time.Minute
-	LoginCodeLimitPhone   = "limit:code:phone:"
-	LoginCodeLimitIP      = "limit:code:ip:"
-	CacheNullTTL          = 2 * time.Minute
-	CacheShopTTL          = 30 * time.Minute
-	CacheShopKey          = "cache:shop:"
-	ShopTypeListKey       = "shopTypeList"
-	SeckillStockKey       = "seckill:stock:"
-	SeckillOrderKey       = "seckill:order:"
-	SeckillTimeKey        = "seckill:time:"
+	LoginCodeKey         = "login:code:"
+	LoginCodeTTL         = 2 * time.Minute
+	LoginUserKey         = "login:token:"
+	LoginUserTTL         = 36000 * time.Minute
+	LoginRefreshAtField  = "refreshAt"
+	LoginRefreshInterval = 30 * time.Minute
+	LoginCodeLimitPhone  = "limit:code:phone:"
+	LoginCodeLimitIP     = "limit:code:ip:"
+	CacheNullTTL         = 2 * time.Minute
+	CacheShopTTL         = 30 * time.Minute
+	CacheShopKey         = "cache:shop:"
+	ShopTypeListKey      = "shopTypeList"
+	SeckillStockKey      = "seckill:stock:"
+	SeckillOrderKey      = "seckill:order:"
+	SeckillTimeKey       = "seckill:time:"
+	// SeckillOutboxKey 秒杀待发订单（ZSET，member = "orderId:userId:voucherId"，score = 写入时间 ms）。
+	// 名字写死在 seckill Lua 里，改名要同步改脚本。
+	SeckillOutboxKey      = "seckill:outbox"
 	BlogLikedBitKey       = "blog:liked:bit:"
 	BlogLikedTopKey       = "blog:liked:top:"
 	BlogLikedTopLimit     = 1000
