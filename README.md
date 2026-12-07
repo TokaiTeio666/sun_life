@@ -429,6 +429,8 @@ deploy/                  # docker compose、nginx 网关、监控、建表脚本
 - [x] 链路追踪：OpenTelemetry → Jaeger，跨服务与跨 Kafka 的完整链路；
 - [ ] PG 仲裁为单点脚本，生产应换 Patroni + etcd 或云数据库；Go 版尚未迁移库存对账任务（Redis 异步复制在主库宕机时可能丢最后几次扣减）。
 
+> 相对原版黑马点评的完整能力对比、与生产级的差距分级和补齐路线，见 [docs/production-gap.md](docs/production-gap.md)。
+
 ---
 
 *本项目为学习项目，基于黑马程序员 hm-dianping 课程源码二次开发，仅供学习交流。*
