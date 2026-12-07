@@ -1,3 +1,5 @@
+> **历史记录**：3-1 / 3-2 部分针对重构前的 Java（Spring Boot）单体，文中 `*.java`、`application.yaml`、`pom.xml` 等文件已随 Go 重构删除；Go 版对应实现见 [../hmdp-go/README.md](../hmdp-go/README.md)。
+
 > 状态：**3-1 评估规划已落地（2026-11-19）**：监控体系与基线工具已就绪，容量基线数据待在独立压测环境实测（见 3-1.5）；3-2 起仍为方案。
 > 承接 [scaling-optimization-plan.md](scaling-optimization-plan.md) 中的「阶段 3：架构演进」，以及 [../docs/scaling-roadmap.md](../docs/scaling-roadmap.md) 的 3.1–3.6。
 > 阶段 0–2 已落地：单机优化、应用无状态、多副本 + nginx 负载均衡与限流、Kafka 12 分区。

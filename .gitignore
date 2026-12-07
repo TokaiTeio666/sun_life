@@ -1,55 +1,44 @@
-HELP.md
-target/
+### Go ###
+hmdp-go/bin/
+*.exe
+*.test
+*.out
+coverage.*
+
+### Python ###
 __pycache__/
 *.pyc
-*.jfr
-!.mvn/wrapper/maven-wrapper.jar
-!**/src/main/**/target/
-!**/src/test/**/target/
+.venv*/
 
-### STS ###
-.apt_generated
-.classpath
-.factorypath
-.project
-.settings
-.springBeans
-.sts4-cache
-
-### IntelliJ IDEA ###
-.idea
-*.iws
+### IDE / 本地工具 ###
+.idea/
 *.iml
-*.ipr
-
-### NetBeans ###
-/nbproject/private/
-/nbbuild/
-/dist/
-/nbdist/
-/.nb-gradle/
-build/
-!**/src/main/**/build/
-!**/src/test/**/build/
-
-### VS Code ###
 .vscode/
+.claude/
+.DS_Store
+Thumbs.db
 
 ### 本地开发/压测杂物（不入库） ###
-# 根目录截图与日志
+# 根目录的截图、草稿与日志：留在本地备查，不上远程
 /*.png
+/*.jpg
+/*.jpeg
+/*.gif
+/*.log
+/*.txt
 jmeter.log
-token.txt
 qc
 query
 
-# Python 虚拟环境与压测过程日志
-.venv-token/
+# 压测过程日志
 perf-logs/
 
-# JMeter 原始结果（体积大，报告 HTML 已入库，需要原始数据可自行生成）
+# JMeter 原始结果（体积大，需要原始数据可自行生成）
 perf/*.jtl
 perf/report-*/
+
+# 历史 Java 版遗留的 JFR 采样
+*.jfr
 
 deploy/cpolar.log
 deploy/cpolar.err.log

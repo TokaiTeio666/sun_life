@@ -164,7 +164,9 @@ def main():
     check("删除图片", r2["success"], r2)
 
     print("== seckill-service")
-    now = dt.datetime.now()
+    # 活动时间用数据库时钟：服务与 PG 都按 TZ=Asia/Shanghai 解释不带时区的时间，
+    # 用运行脚本机器的本地时间（CI 上是 UTC）会差 8 小时，导致券已结束、下单失败。
+    now = dt.datetime.strptime(sql("SELECT to_char(LOCALTIMESTAMP, 'YYYY-MM-DD\"T\"HH24:MI:SS')"), "%Y-%m-%dT%H:%M:%S")
     _, r = call("POST", "/voucher/seckill", body={
         "shopId": 1, "title": "冒烟秒杀券", "payValue": 100, "actualValue": 200, "stock": 2,
         "beginTime": (now - dt.timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%S"),
@@ -181,6 +183,9 @@ def main():
     t3, _ = login("137" + str(random.randint(10000000, 99999999)))
     _, d = call("POST", f"/voucher-order/seckill/{vid}", t3)
     check("库存售罄", c["success"] and not d["success"] and d["errorMsg"] == "库存不足", d)
+    if not a.get("success"):
+        print(f"秒杀下单失败，后续订单检查无法进行。失败 {len(failures)} 项: {failures}")
+        sys.exit(1)
     order_id = a["data"]
     status = 0
     for _ in range(20):

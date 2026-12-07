@@ -1,5 +1,8 @@
 # 行为变更说明（scaling 优化）
 
+> **历史记录**：本文写于 Java（Spring Boot）版本时期，文中的 `application.yaml`、Java 类名等指重构前的实现（已删除，见 git 历史）。
+> Go 版沿用了同名的环境变量开关与相同的外部行为，差异见 [../hmdp-go/README.md](../hmdp-go/README.md)「与 Java 版的差异」。
+
 本文逐项列出这次优化后**外部可观察到的行为变化**：接口返回、Redis key、数据库结构、部署与运维方式。
 设计动机与分阶段路线见 [scaling-roadmap.md](scaling-roadmap.md)，执行计划见 [../plan/scaling-optimization-plan.md](../plan/scaling-optimization-plan.md)。
 

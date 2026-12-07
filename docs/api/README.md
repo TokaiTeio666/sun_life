@@ -19,7 +19,7 @@
 | -------- | ------------------------------------------------ |
 | 服务名      | hmdp                                             |
 | Base URL | `http://localhost:8081`                          |
-| 端口       | `8081`（见 `application.yaml`）                     |
+| 端口       | `8081`（nginx 网关，`deploy/.env` 的 `APP_PORT`）；前端页面经 `8080/api` 代理 |
 | 上下文路径    | 无                                                |
 | 统一响应格式   | `Result`：\`{ "success": bool, "errorMsg": string |
 | 鉴权方式     | 请求头 `authorization` 携带登录 token（Redis token）      |

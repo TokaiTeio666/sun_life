@@ -3,7 +3,7 @@
     批量生成压测登录态：从 tb_user 取用户，写入 Redis login:token:*，输出 JMeter CSV。
 
 .DESCRIPTION
-    等价于根目录 gen_tokens.py，但只依赖 PowerShell + Docker，Windows 环境无需 Python。
+    与 perf/baseline/seed_data.py --steps tokens 等价，但只依赖 PowerShell + Docker，Windows 环境无需 Python。
     默认连接 compose 中的 hmdp-postgres / hmdp-redis 容器。
 
 .EXAMPLE
