@@ -11,7 +11,9 @@
 | --- | --- |
 | [../hmdp-go/README.md](../hmdp-go/README.md) | Go 微服务架构、目录、运行方式、环境变量、与 Java 版的差异 |
 | [api/README.md](api/README.md) | 后端接口文档；Postman 集合 [api/hmdp.postman_collection.json](api/hmdp.postman_collection.json) |
-| [monitoring.md](monitoring.md) | Prometheus + Grafana + exporter 的启动、指标与告警规则 |
+| [monitoring.md](monitoring.md) | Prometheus + Grafana + exporter、Loki 日志、Alertmanager 告警路由的启动、指标与告警规则 |
+| [runbook/](runbook/README.md) | 告警处理手册（P0 / P1 告警的 `runbook_url` 指向这里） |
+| [backup-restore.md](backup-restore.md) | PostgreSQL PITR（WAL-G）与 Redis 备份、恢复步骤、RPO / RTO 实测 |
 | [high-availability.md](high-availability.md) | Redis 哨兵 / PostgreSQL 主从 / Kafka 3 broker 的编排、故障演练与链路追踪（Jaeger） |
 | [bench-deploy.md](bench-deploy.md) | 把 compose 拆到多台机器做分机压测 |
 | [../perf/README.md](../perf/README.md) | 秒杀与缓存 A/B 压测复现 |
@@ -23,8 +25,8 @@
 | --- | --- |
 | [solved-problems.md](solved-problems.md) | 已解决问题记录：现象、根因、修复、验证 |
 | [capacity-baseline-report.md](capacity-baseline-report.md) | 本机容量基线与瓶颈归因（历史：Java + MySQL 时期测得） |
-| [stability-drills.md](stability-drills.md) | 杀副本 / Redis 重启 / Kafka 停机 / 过载演练（历史：Java 时期） |
-| [behavior-changes.md](behavior-changes.md) | 各阶段优化对外可见的行为变化、MySQL → PostgreSQL 迁移（历史：Java 时期） |
+| [stability-drills.md](stability-drills.md) | 杀副本 / Redis 重启 / Kafka 停机 / 过载演练（历史：Java 时期）；第 6 节为 Go 版 S1 / S2 演练（一致性、PITR、可观测、降级） |
+| [behavior-changes.md](behavior-changes.md) | 各阶段优化对外可见的行为变化、MySQL → PostgreSQL 迁移（历史：Java 时期）；第 8 节为 S1 / S2 生产化变更 |
 
 ## 为什么这么做 / 接下来做什么
 
@@ -33,6 +35,6 @@
 | [scaling-roadmap.md](scaling-roadmap.md) | 按用户量逐级扩容的路线与当前所处阶段 |
 | [production-gap.md](production-gap.md) | 与生产级的能力差距分级与补齐优先级 |
 | [knowledge/](knowledge/README.md) | 原理笔记：连接池、拐点与安全容量 |
-| [../plan/production-readiness-plan.md](../plan/production-readiness-plan.md) | 生产化技术方案（P0 / P1，进行中） |
+| [../plan/production-readiness-plan.md](../plan/production-readiness-plan.md) | 生产化技术方案（S0–S2 已完成，S3 起待做） |
 | [../plan/phase3-architecture-plan.md](../plan/phase3-architecture-plan.md) | 阶段 3 架构演进方案（历史：3-1/3-2 基于 Java 版） |
 | [../plan/scaling-optimization-plan.md](../plan/scaling-optimization-plan.md) | 阶段 0–2 优化计划（历史，已执行） |

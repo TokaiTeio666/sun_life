@@ -91,12 +91,12 @@ sequenceDiagram
 
     U->>API: POST /voucher-order/seckill/{id}
     API->>API: 售罄本地标记命中 → 直接返回
-    API->>R: ① Lua：活动时间 + 库存 + 一人一单 + 扣库存
+    API->>R: ① Lua：活动时间 + 库存 + 一人一单 + 扣库存 + 写 outbox
     alt Lua 返回非 0
         R-->>API: 库存不足 / 重复下单 / 未开始 / 已结束
         API-->>U: 失败
     else Lua 返回 0
-        API->>K: ② 本地发号，异步 send(key=userId, acks=all)
+        API->>K: ② 本地发号，异步 send(key=userId, acks=all)，确认后删 outbox 条目（未确认的由 relay 重发）
         API-->>U: 返回订单 id（立即响应）
         K->>C: ③ 批量拉取
         C->>DB: ④ 一个事务：按券聚合扣库存 + COPY 批量插订单
@@ -112,7 +112,7 @@ sequenceDiagram
 
 | 问题 | 方案 | 位置 |
 | --- | --- | --- |
-| 扣库存成功但消息没发出去 | 异步发送回调失败时执行回滚 Lua，恢复 Redis 库存与去重标记 | `services/seckill/seckill.go` `onSendFailure` |
+| 扣库存成功但消息没发出去 | 不立即回滚：条目留在 outbox，relay 每 5s 重发超过 20s 未确认的；5 分钟仍失败才作废订单并回补库存（见下方 outbox 一行） | `services/seckill/seckill.go` `onSendComplete` |
 | Broker 抖动 / 副本切换 | `acks=all`；高可用模式 3 broker、副本因子 3 | `pkg/kafkax` |
 | 消费失败 | 批量 → 逐条降级 → 重试 3 次 → `seckill.orders.DLT`；存储切换期间等待恢复而不是进死信 | `services/seckill/consumer.go` |
 | 重复投递（至少一次） | 整批处理完才提交位点 + 订单 id 主键幂等 | 同上 |
@@ -121,8 +121,10 @@ sequenceDiagram
 | 订单号依赖 Redis 自增 | 默认本地发号（时间戳 + Redis 租约分配的机器号 + 序列），`ORDER_ID_MODE=redis` 可切回 | `services/seckill/idworker.go` |
 | 订单超时未支付 | 每分钟一次、分布式锁保证集群单实例执行；`UPDATE ... FOR UPDATE SKIP LOCKED RETURNING` 一批关单，回补 DB + Redis 库存 | `consumer.go` `closeTimeoutOrders` |
 
-> 已知边界：Lua 扣减成功、Kafka send 之前进程崩溃，仍会出现「扣了库存但没有订单」；彻底解决需要 outbox / 本地消息表或库存对账，
-> 见 [docs/production-gap.md](docs/production-gap.md)。
+| Lua 扣减后、Kafka 投递前崩溃 | Redis outbox：Lua 扣减时原子写入待投递集合，确认后删除；relay 重发未确认条目，5 分钟仍发不出去则作废订单、回补库存 | `services/seckill/outbox.go` |
+| Redis 与 DB 库存漂移 | 每 15s 对账 `DB − Redis − outbox`，差异告警，可开启以 DB 为准自动修正 | `services/seckill/reconcile.go` |
+
+> 一致性演练（进程崩溃 / Kafka 不可用 / 库存漂移）：`python deploy/drills/seckill_consistency_drill.py`，行为细节见 [docs/behavior-changes.md](docs/behavior-changes.md) 第 8 节。
 
 ### 4.2 缓存：穿透 / 击穿 / 雪崩 / 一致性
 
@@ -284,7 +286,8 @@ deploy\stop.bat            # 或 sh deploy/stop.sh；数据卷保留
 
 | 服务 | 镜像 | 说明 |
 | --- | --- | --- |
-| `postgres` | postgres:16.4 | 数据卷为空时自动导入 `deploy/db/hmdp.sql`，开启 `pg_stat_statements` |
+| `postgres` | postgres:16.4 | 开启 `pg_stat_statements` |
+| `migrate` | 本地构建（`hmdp-go/Dockerfile`） | 一次性任务：goose 执行 `hmdp-go/migrations`，空库时导入演示数据；业务服务等它成功后启动 |
 | `redis` | redis:7.2 | 缓存 / 布隆过滤器 / 位图 / HLL / 锁 / 库存 |
 | `kafka` | apache/kafka:3.7.0 | KRaft 单节点 |
 | `user-service` / `shop-service` / `blog-service` / `seckill-service` | 本地构建（`hmdp-go/Dockerfile`） | 无状态，可 `--scale <服务>=N` 多副本 |
@@ -302,6 +305,8 @@ deploy\stop.bat            # 或 sh deploy/stop.sh；数据卷保留
 | `deploy/docker-compose.monitoring.yml` | Prometheus / Grafana（`:3000`）/ 各 exporter | [docs/monitoring.md](docs/monitoring.md) |
 | `deploy/docker-compose.ha.yml` | Redis 哨兵、PG 主从、Kafka 3 broker | [docs/high-availability.md](docs/high-availability.md) |
 | `deploy/docker-compose.tracing.yml` | OpenTelemetry → Jaeger（`:16686`） | 同上第七节 |
+| `deploy/docker-compose.logging.yml` | Loki + Promtail，各服务开启访问日志 | [docs/monitoring.md](docs/monitoring.md) |
+| `deploy/docker-compose.backup.yml` | WAL-G 归档 + 每日全量（PITR）、Redis AOF + 每小时 RDB 备份 | [docs/backup-restore.md](docs/backup-restore.md) |
 | `deploy/docker-compose.bench-app.yml` | 分机压测时的应用机编排 | [docs/bench-deploy.md](docs/bench-deploy.md) |
 
 ```bash
@@ -355,14 +360,17 @@ jmeter -n -t perf/seckill-bench.jmx -JTHREADS=500 -JTOKEN_FILE=./token.txt -JSER
 sun_life/
 ├── hmdp-go/                 Go 微服务（一个 module）
 │   ├── pkg/                 公共库：配置、DB/Redis（含哨兵 / 多主机）、本地缓存与失效广播、分布式锁、Kafka、HTTP 层、指标、追踪
-│   ├── services/            user / shop / blog / seckill 四个服务
+│   ├── services/            user / shop / blog / seckill 四个服务，migrate 迁移任务
+│   ├── migrations/          goose 迁移（基线建表）与 seed/demo.sql 演示数据
 │   └── scripts/             smoke_test.py（端到端冒烟）、check_rules.py（告警规则与指标一致性）
 ├── deploy/
-│   ├── docker-compose*.yml  主编排与监控 / 高可用 / 追踪 / 分机压测叠加编排
-│   ├── db/hmdp.sql          建表与初始数据
+│   ├── docker-compose*.yml  主编排与监控 / 高可用 / 追踪 / 日志 / 备份 / 分机压测叠加编排
+│   ├── backup/              WAL-G 镜像、备份 sidecar、PITR 恢复脚本与演练
+│   ├── drills/              秒杀一致性演练、可观测与降级演练
+│   ├── logging/             Loki / Promtail 配置
 │   ├── frontend/            前端静态页与 nginx 网关配置
 │   ├── ha/                  哨兵 / PG 主从脚本、故障演练 failover_drill.py
-│   └── monitoring/          Prometheus 配置与告警规则、Grafana 看板、exporter 配置
+│   └── monitoring/          Prometheus 配置与告警规则、Alertmanager 与 IM 适配器、Grafana 看板与数据源、exporter 配置
 ├── perf/                    JMeter 脚本、token 生成、锁失效演示；baseline/ 为容量基线工具与结果摘要
 ├── docs/                    设计、实测、演练、问题记录与接口文档（索引见 docs/README.md）
 ├── plan/                    各阶段技术方案
@@ -377,9 +385,11 @@ sun_life/
 - [x] 存储层高可用（Redis 哨兵、PG 主从自动切换、Kafka 3 broker），故障演练 0 丢单；
 - [x] 监控告警、链路追踪、CI（静态检查 + 单测 + 端到端冒烟 + 规则校验）；
 - [ ] **Go + PostgreSQL 版本的容量基线未重测**，第五节数字为 Java 时期结果；分机扩展效率也未实测；
-- [ ] Lua 扣减成功与 Kafka 投递之间仍有极小窗口；Go 版尚未迁移库存对账任务（Redis 异步复制在主库宕机时也可能丢最后几次扣减）；
+- [x] 秒杀 outbox 与库存对账（崩溃 / Kafka 不可用 / 漂移演练 0 静默丢单）、goose schema 迁移、PG PITR 备份（演练 RTO 4.6s）；
+- [x] 日志聚合（Loki，按 traceId 串起请求与异步落库）、Alertmanager 分级告警到 IM + runbook、blog → user 熔断降级；
+- [ ] HA 编排的 PG 主从尚未接入 WAL-G 归档（见 [docs/backup-restore.md](docs/backup-restore.md)）；
 - [ ] PG 仲裁为单点脚本，生产应换 Patroni + etcd 或云数据库；
-- [ ] 支付、短信为模拟实现；应用层全局限流 / 熔断未接入（已有网关限流与 DB 并发闸）；
+- [ ] 支付、短信为模拟实现；应用层全局限流未接入（已有网关限流与 DB 并发闸）；
 - [ ] govulncheck 报告的 Go 标准库 / 依赖漏洞待升级 Go 版本后处理（CI 中暂不阻断）。
 
 > 与生产级的完整差距分级和补齐路线见 [docs/production-gap.md](docs/production-gap.md)，P0 / P1 落地方案见 [plan/production-readiness-plan.md](plan/production-readiness-plan.md)。

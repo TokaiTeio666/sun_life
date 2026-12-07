@@ -184,7 +184,7 @@ MySQL 不限速、4 并发时 2 万次请求 0 失败；默认配置（连接池
 | 券卖完之后的 `POST /voucher-order/seckill/{id}` | 每个请求一次订单号 `INCR` + 一次 Lua | Lua 返回库存不足后，副本内记 5s 的售罄标记；标记期间直接返回「库存不足」，不访问 Redis |
 | 标记期间，已经下过单的用户再次请求 | `不能重复下单` | `库存不足` |
 | 标记期间活动结束 | `秒杀已经结束` | 最多 5s 内仍返回 `库存不足` |
-| 超时关单回补库存、订单消息发送失败回滚库存、新增秒杀券 | — | 清除本机标记并广播其他副本清除（复用 1.9 的通道，消息 `soldOut\|{voucherId}`） |
+| 超时关单回补库存、outbox 作废订单回补库存（2026-12-07 前为「订单消息发送失败回滚库存」）、新增秒杀券 | — | 清除本机标记并广播其他副本清除（复用 1.9 的通道，消息 `soldOut\|{voucherId}`） |
 | 直接改 Redis 库存（运维、压测重置） | 立即可抢 | 最多 5s 后可抢；`perf/baseline/reset-seckill.sh` 已加上清除标记的广播 |
 
 - 开关：`SECKILL_SOLDOUT_FLAG=false`；标记保留时间 `hmdp.seckill.soldout-ttl-seconds`（默认 5）。
@@ -345,7 +345,7 @@ DB 订单 2000 行、DB 与 Redis 库存都是 98000；期间 `INCR` 0 次（`OR
 
 ## 4. 数据库变化
 
-### 4.1 新增索引（MySQL 时期由 `db/migration_v2.sql` 补齐，已删除；PG 版 `hmdp.sql` 已包含）
+### 4.1 新增索引（MySQL 时期由 `db/migration_v2.sql` 补齐，已删除；PG 版 `hmdp.sql` 已包含，现为 goose 基线 `hmdp-go/migrations/00001_baseline.sql`）
 
 > MySQL 时期的记录。迁移到 PostgreSQL 后 `migration_v2.sql` 已删除，这些索引都在 PG 版 `hmdp.sql` 里，
 > 其中 `idx_status_ctime` 换成了部分索引 `idx_voucher_order_unpaid_ctime`，见第 7 节。
@@ -384,7 +384,7 @@ DB 订单 2000 行、DB 与 Redis 库存都是 98000；期间 `INCR` 0 次（`OR
 | nginx | 单上游、无长连接复用 | `upstream` + `keepalive 64`、`proxy_next_upstream`、gzip、静态资源 7 天缓存、`X-Real-IP` 透传 |
 | 客户端 / 网关 keep-alive | nginx 1.18 默认每连接 100 个请求（1.19 起才是 1000），Tomcat 默认也是 100 | 都调到 `100000`：本机基线 20k QPS 时曾 30s 堆出 8874 个 TIME_WAIT、200 并发 1.33% `BindException`，调大后消失 |
 | Redis 连接池（Java 版） | `max-active: 50`、`max-idle: 20`、`min-idle: 5` | `max-idle: 50`、`min-idle: 10`。commons-pool2 在空闲数达到 `max-idle` 时**归还即销毁**，高并发下变成借出→销毁→重建；JFR 实测 564 条新建连接/s、`GenericObjectPool.create()` 锁等待平均 25ms。修复后 `/blog/hot` 5.8k→11.8k QPS、P99 159ms→18ms，见容量基线报告第 9 节。Go 版 go-redis 不限制空闲连接数，无此问题 |
-| 旧数据卷升级 | 只有 `hmdp.sql` 初始化时的结构 | （MySQL 时期）早期数据卷需手动执行 `migration_v2.sql` 补索引。迁移到 PG 后该脚本已删除，新数据卷首次启动即包含全部索引；`seed_data.py` 仍会预检索引 |
+| 旧数据卷升级 | 只有 `hmdp.sql` 初始化时的结构 | （MySQL 时期）早期数据卷需手动执行 `migration_v2.sql` 补索引。迁移到 PG 后该脚本已删除，新数据卷首次启动即包含全部索引；`seed_data.py` 仍会预检索引。2026-12-07 起结构由 goose 迁移管理，见第 8.3 节 |
 
 **容量注意**：每个副本最多 30 个 DB 连接，`副本数 × DB_POOL_MAX` 需小于 PostgreSQL `max_connections`（默认 100，原 MySQL 为 151），见第 7.5 节。
 
@@ -474,9 +474,79 @@ MySQL 的 `ON UPDATE CURRENT_TIMESTAMP` 由触发器 `set_update_time()` 实现�
 | 项 | 之前 | 之后 |
 | --- | --- | --- |
 | 数据库服务 | `mysql`（mysql:8.0），容器 `hmdp-mysql`，宿主端口 3307 | `postgres`（postgres:16.4），容器 `hmdp-postgres`，宿主端口 5433（`PG_PORT`） |
-| 数据卷 | `hmdp-mysql8-data` | `hmdp-pg16-data`。**旧 MySQL 数据不迁移**：初始数据由 `hmdp.sql` 导入，压测数据用 `perf/baseline/seed_data.py` 重新生成；旧卷不再使用，确认不需要后可手动删除 |
+| 数据卷 | `hmdp-mysql8-data` | `hmdp-pg16-data`。**旧 MySQL 数据不迁移**：初始数据由 `hmdp.sql` 导入（2026-12-07 起由 `migrate` 容器在空库时导入 `hmdp-go/migrations/seed/demo.sql`），压测数据用 `perf/baseline/seed_data.py` 重新生成；旧卷不再使用，确认不需要后可手动删除 |
 | 环境变量 | `MYSQL_ROOT_PASSWORD`、`MYSQL_PORT`、`APP_MYSQL_ADDR`、`MYSQL_MAX_CONNECTIONS`、`MYSQL_BUFFER_POOL`、`MYSQL_REDO_LOG` | `POSTGRES_PASSWORD`、`PG_PORT`、`APP_PG_ADDR`、`PG_MAX_CONNECTIONS`、`PG_SHARED_BUFFERS`、`PG_EFFECTIVE_CACHE_SIZE`、`PG_MAX_WAL_SIZE` |
 | 慢查询 | 慢查询日志 `slow.log` + `Slow_queries` 计数 | 超过 200ms 的语句写容器日志（`docker logs hmdp-postgres`）；Top SQL 来自 `pg_stat_statements`；没有慢查询次数指标，所以去掉了慢查询告警 |
 | 监控 | mysqld_exporter（:9104） | postgres-exporter（:9187），开启 `stat_statements` 采集器，自定义查询在 `deploy/monitoring/postgres-exporter/queries.yaml`；告警改为 PostgresDown / PostgresConnectionsHigh / PostgresLockWaits / PostgresDeadlocks / PostgresExporterDown，见 [monitoring.md](monitoring.md) |
 | 连接数上限 | `max_connections` 默认 151 | 默认 100。PG 每个连接一个后端进程，`副本数 × DB_POOL_MAX` 要明显小于它；横向扩副本时考虑在前面加 PgBouncer（transaction 模式） |
 | 压测工具 | sysbench + `sql-bench.lua` | pgbench（随 `postgres:16.4` 镜像提供），见 `perf/baseline/README.md`；MySQL 时期的压测数字需要在 PG 上重测 |
+
+---
+
+## 8. 生产化：一致性兜底与可运维（2026-12-07，S1 / S2）
+
+执行计划见 [../plan/production-readiness-plan.md](../plan/production-readiness-plan.md)，差距评估见 [production-gap.md](production-gap.md)。
+
+### 8.1 秒杀 outbox（S1-1）
+
+| 场景 | 之前 | 之后 |
+| --- | --- | --- |
+| Lua 扣减 | 校验 + 一人一单 + 扣库存 | 同一个脚本里再 `ZADD seckill:outbox <时间戳> <订单消息>`，与扣减原子生效 |
+| Kafka 投递成功 | — | 回调里 `ZREM` 该条目 |
+| Kafka 投递失败 | **立即回滚 Redis 库存**，订单状态缓存写 `-1`（回滚本身也可能失败 → `SeckillSendRollbackFailed`） | 不回滚，条目留在 outbox；relay（分布式锁，每 5s）重发超过 20s 未确认的条目，消费端按订单 id 幂等 |
+| Lua 之后、send 之前进程崩溃 | **扣了库存、没有订单，且无人知道** | 条目仍在 outbox，其他副本或重启后的进程的 relay 补发 |
+| Kafka 长时间不可用 | 下单时直接失败、库存回滚 | 下单仍返回订单 id；`GET /voucher-order/status/{id}` 在最长 5 分钟内返回 `0`（尚未落库）；超过 5 分钟（`SECKILL_OUTBOX_GIVEUP_SECONDS`）作废：DB 插入 `status=4` 的占位订单（`update_time = create_time`，防止 Kafka 恢复后旧消息把订单复活），回补 Redis 库存与一人一单，状态缓存写 `-1`；用户可以重新抢 |
+| 作废时订单其实已落库（只是确认丢了） | — | 识别为 `already_created`，不回补库存 |
+
+新环境变量：`SECKILL_OUTBOX_RESEND_AFTER_SECONDS`（20）、`SECKILL_OUTBOX_GIVEUP_SECONDS`（300）、`SECKILL_OUTBOX_BATCH`（500）、`SECKILL_OUTBOX_RELAY_SECONDS`（5）。
+新 Redis key：`seckill:outbox`（ZSET，score = 写入时间毫秒）。告警 `SeckillSendRollbackFailed` 删除，新增 `SeckillOutboxStuck`、`SeckillOrdersVoided`。
+
+故障注入：`SECKILL_FAULT_EXIT_BEFORE_SEND=<概率>` 让进程在 Lua 成功后、send 前直接退出，**只在 `HMDP_ENV=drill` 时生效**。
+演练：`python deploy/drills/seckill_consistency_drill.py`（crash / kafka-down / drift 三个场景）。
+
+### 8.2 库存对账（S1-2）
+
+- 每个副本每 15s（`SECKILL_RECONCILE_SECONDS`）对未结束或结束不足 1 小时的券计算 `gap = DB 库存 − Redis 库存 − outbox 中该券条目数`，导出 `hmdp_seckill_stock{source}`、`hmdp_seckill_stock_gap`、`hmdp_seckill_consumer_lag`；
+- 默认只告警（`SeckillOversellRisk`、`SeckillStockGapNotConverging`）；`SECKILL_RECONCILE_FIX=true` 时，消费积压为 0 且连续 3 轮差值不变才抢锁、用 CAS 脚本以 DB 为准修正 Redis 库存（Redis 库存在此期间变化则放弃本轮）。
+
+### 8.3 schema 迁移（S1-4）
+
+| 项 | 之前 | 之后 |
+| --- | --- | --- |
+| 建表 | postgres 容器首次启动执行 `deploy/db/hmdp.sql`（只对空卷生效） | 一次性容器 `migrate`（goose v3，迁移文件嵌入二进制）执行 `hmdp-go/migrations/*.sql`；业务服务 `depends_on: service_completed_successfully` |
+| 演示数据 | 在 `hmdp.sql` 里 | `hmdp-go/migrations/seed/demo.sql`，只在 `tb_shop` 为空时导入 |
+| 已有数据卷 | — | 基线迁移全部用 `IF NOT EXISTS`，在已有库上执行不改数据，只登记版本 |
+| 手动操作 | — | `docker compose run --rm migrate status` / `down-to <版本>` |
+
+`deploy/db/hmdp.sql` 已删除（内容移到基线迁移与 seed）。
+
+### 8.4 备份（S1-3）
+
+新增叠加编排 `deploy/docker-compose.backup.yml`：PG 改用带 WAL-G 的镜像，`archive_mode=on`、`archive_timeout=60`，WAL 与每日全量写入 S3 兼容存储（SeaweedFS）；
+Redis 每小时 RDB 备份。细节、恢复步骤与踩坑见 [backup-restore.md](backup-restore.md)。
+
+### 8.5 日志（S2-1）
+
+| 项 | 之前 | 之后 |
+| --- | --- | --- |
+| traceId | 只有错误日志手动带 | 所有带 ctx 的日志自动带 `traceId` / `spanId`（slog handler 从 ctx 读取） |
+| 访问日志 | 无 | `ACCESS_LOG=true` 时每个请求一行；默认关闭，只记超过 `SLOW_REQUEST_LOG_MS`（500）的慢请求和 5xx。logging 编排默认打开 |
+| 秒杀异步落库日志 | 无 traceId | 批量落库日志带该批消息的 `traceIds` 列表，逐条落库日志带原请求的 traceId |
+| 采集 | `docker logs` | `deploy/docker-compose.logging.yml`：Promtail（docker 服务发现）→ Loki，Grafana 中日志与 Jaeger 链路互相跳转 |
+
+### 8.6 告警（S2-2）
+
+Prometheus 告警经 Alertmanager 按 P0 / P1 / P2 路由，再由 `im-webhook` 适配器转成飞书 / 企业微信 / 钉钉机器人消息（`IM_TYPE`、`IM_WEBHOOK_URL`）；
+新增 SLO 燃烧率规则 `hmdp-slo.yml`；P0 / P1 告警带 `runbook_url`，指向 `docs/runbook/`。见 [monitoring.md](monitoring.md) 第 4 节。
+
+### 8.7 blog → user-service 调用治理（S2-3）
+
+| 场景 | 之前 | 之后 |
+| --- | --- | --- |
+| 超时 | 2s | 300ms（`USER_CLIENT_TIMEOUT_MS`） |
+| 重试 | 无 | 只重试网络错误与 5xx，总量不超过请求数的 10%（`USER_CLIENT_RETRY_RATIO`） |
+| user-service 故障 | 请求等满超时后 blog 接口报错 | 连续失败后熔断打开 30s（`USER_CLIENT_BREAKER_OPEN_SECONDS`），期间不调用；返回降级数据 |
+| 降级数据 | — | 优先返回最近一次成功拿到的用户信息（本地缓存，`USER_CLIENT_FALLBACK_TTL_SECONDS`=60、`USER_CLIENT_FALLBACK_MAX_SIZE`）；没有缓存时返回占位用户：昵称 `用户{id}`、空头像 |
+| 手动降级 | — | `SET config:degrade:blog-user 1` 并 `PUBLISH hmdp:local-cache:evict "degrade\|blog-user"`，所有副本立即停止调用 user-service；`DEL` 后同样广播恢复 |
+
+影响的接口：笔记详情 / 热门笔记 / 关注 Feed 中的作者信息、`/blog/likes/{id}` 点赞用户列表。

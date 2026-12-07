@@ -17,6 +17,20 @@
 
 原则：**每项先写验收脚本，再写实现**；每项能独立合并、独立回滚；不为了“名词”引入组件。
 
+### 进度（2026-12-07）
+
+| 迭代 | 状态 | 验收结果 | 与方案的偏差 |
+| --- | --- | --- | --- |
+| S0 | ✅ | 规则漂移检查进 CI；GitHub Actions：vet / test / lint / govulncheck / compose 冒烟 | 分支保护未开启；govulncheck 暂不阻断（Go 1.23 有已知漏洞，待升级） |
+| S1-1 outbox | ✅ | 11 次在 Lua 与 send 之间杀进程，0 静默丢单；Kafka 停机超过放弃时间 → 作废、回补、可重抢、不复活 | 演练写成 Python 脚本 `deploy/drills/seckill_consistency_drill.py`（crash / kafka-down / drift），故障注入只在 `HMDP_ENV=drill` 生效 |
+| S1-2 对账 | ✅ | −5 / +3 差异 14s 内发现，开启修正后约 30s 修正 | 消费积压由 seckill 自己用 Kafka API 计算（`hmdp_seckill_consumer_lag`），不依赖 kafka-exporter |
+| S1-3 PITR | ✅ | 5000 行误删恢复，RTO 4.6s，RPO ≤ 60s | **SeaweedFS 替代 MinIO**（本机拉不到 MinIO 镜像）；演练是 `deploy/backup/pitr_drill.py`，误删一个券的订单而非 DROP 整表（线上不停服，恢复路径相同）；Redis 用 `redis-cli --rdb` 拉取而非 BGSAVE；新增 `redis-aof-entry.sh` 解决已有 RDB 卷开 AOF 丢数据；**HA 编排的从库未换 WAL-G 镜像**，记录在 `docs/backup-restore.md` |
+| S1-4 迁移 | ✅ | 新库与已有库均可重复执行 | 种子数据放 `hmdp-go/migrations/seed/demo.sql`（嵌入 migrate 二进制），只在空库导入 |
+| S2-1 日志 | ✅ | 按 traceId 串起访问日志、批量落库日志与 Jaeger 链路 | 访问日志由 `ACCESS_LOG` 开关控制（默认关，避免压测时日志量影响基线）；批量落库日志带一批 `traceIds` |
+| S2-2 告警 | ✅ | P0 90s 送达且带 runbook，恢复通知 60s | IM 接收器写成自带的 `im_webhook.py` 适配器（飞书 / 企业微信 / 钉钉三种格式，未配置时只记录，可从 `/messages` 查看），演练用它验证送达 |
+| S2-3 治理 | ✅ | 停 user-service：0 错误、P99 不变；恢复后熔断 0.5s 关闭；强制降级生效 | 降级缓存是 userclient 内的「最近一次成功」缓存，而非复用 `pkg/localcache`；演练在 `deploy/drills/observability_drill.py` |
+| S3 / S4 | 未开始 | | |
+
 ---
 
 ## S0：止血（今天开始）
@@ -183,6 +197,8 @@ Kafka 部分无法按券精确统计，所以采用“**静默窗口**”判断�
 - 场景 B（扣减无订单）：直接 `DECR` Redis 库存 → `SeckillStockGapNotConverging` 触发并被修正。
 
 ### S1-3 PG 备份与时间点恢复（PITR）
+
+> 实施时 MinIO 换成了 SeaweedFS，演练脚本为 `deploy/backup/pitr_drill.py`，见上方进度表与 [../docs/backup-restore.md](../docs/backup-restore.md)。
 
 选型：**WAL-G + MinIO**。MinIO 同时作为 S4 对象存储（图片上传）的底座，一次引入两处复用。
 

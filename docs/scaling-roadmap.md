@@ -4,7 +4,7 @@
 阶段 0–2 已在本仓库落地；阶段 3 中监控、存储层高可用与链路追踪已落地，其余为方案。
 
 > 2026-11 数据库已由 MySQL 8 迁移到 PostgreSQL 16（见 [behavior-changes.md](behavior-changes.md)）。下文阶段 0–2 的描述保留当时 MySQL 的说法，
-> 索引与连接数约束以 PG 版 `deploy/db/hmdp.sql` 和 `max_connections`（默认 100）为准。
+> 索引与连接数约束以 PG 版迁移 `hmdp-go/migrations/00001_baseline.sql` 和 `max_connections`（默认 100）为准。
 
 | 阶段 | 规模（参考） | 核心思路 | 状态 |
 | --- | --- | --- | --- |
@@ -46,7 +46,7 @@
 | 秒杀落库 | 每条消息：锁 + SELECT + UPDATE 热点库存行 + INSERT | **批量消费**：一批按券聚合成一条 `stock = stock - n` + 多值 INSERT；失败降级逐条，再失败进 DLT |
 | 超时关单 | 全表扫描 + 一次性加载 + 单个大事务 | `idx_status_ctime`（PG 版为部分索引 `idx_voucher_order_unpaid_ctime`）；每批 500 条独立短事务；库存回补按券聚合；Redis 回补 pipeline |
 | 秒杀 Lua | 不校验活动时间 | 校验 `seckill:time:{id}`（启动/新增券时预热） |
-| 索引 | 多张表只有主键 | 见 `deploy/db/hmdp.sql`（原 MySQL 补索引脚本 `migration_v2.sql` 已随迁移删除） |
+| 索引 | 多张表只有主键 | 见 `hmdp-go/migrations/00001_baseline.sql`（原 MySQL 补索引脚本 `migration_v2.sql` 已随迁移删除） |
 | 连接池 | Hikari 默认 10、Lettuce 10，对 200 个 Tomcat 线程 | Hikari 30、Lettuce 50，显式超时 |
 | 日志 | `com.hmdp: debug`（SQL、每条消息都打日志） | 默认 info，`--spring.profiles.active=dev` 打开 debug |
 | JDBC | 批量插入逐条执行 | `rewriteBatchedStatements=true` |
