@@ -203,6 +203,24 @@ groups:
         labels: {severity: P2}
         annotations: {summary: "PostgreSQL 死锁 {{ $value }} 次/秒"}
 
+      # WAL 归档（叠加 docker-compose.backup.yml 时生效）：归档失败 = 时间点恢复的 RPO 在变大
+      - alert: PostgresWalArchiveFailing
+        expr: increase(pg_archiver_failed_count[10m]) > 0
+        labels: {severity: P1}
+        annotations:
+          summary: "PostgreSQL WAL 归档失败 {{ $value }} 次（10 分钟内）"
+          description: "对象存储不可达或凭据错误。归档失败的 WAL 会堆在 pg_wal 里，持续失败会占满磁盘。"
+          runbook_url: "https://github.com/TokaiTeio666/sun_life/blob/master/docs/runbook/backup.md"
+
+      - alert: PostgresWalArchiveStale
+        # archive_timeout=60s：正常情况下至少每分钟归档一次
+        expr: pg_archiver_enabled == 1 and pg_archiver_last_archived_age_seconds > 300
+        for: 5m
+        labels: {severity: P1}
+        annotations:
+          summary: "PostgreSQL 已 {{ $value | humanizeDuration }} 没有成功归档 WAL"
+          runbook_url: "https://github.com/TokaiTeio666/sun_life/blob/master/docs/runbook/backup.md"
+
       - alert: PostgresExporterDown
         expr: up{job="postgres"} == 0
         for: 1m

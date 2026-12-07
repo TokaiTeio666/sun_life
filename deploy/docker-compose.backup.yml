@@ -1,0 +1,138 @@
+# ========== sun_life 备份编排（S1-3：PostgreSQL PITR + Redis 备份） ==========
+# 与主编排叠加使用：
+#   docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.backup.yml up -d --build
+#
+# 组成：
+#   s3            SeaweedFS 单机 S3 网关（备份存储；生产换云对象存储）。宿主机 :8333
+#   postgres      换成 postgres + WAL-G 镜像，开启 WAL 归档：archive_command = wal-g wal-push，
+#                 archive_timeout=60 → 低写入量时也至少每分钟归档一次，RPO ≤ 1 分钟
+#   pg-backup     全量备份 sidecar：启动即做一次，之后每天一次，保留 7 份（wal-g backup-push / delete retain）
+#   redis         开启 AOF（everysec）；已有 RDB 数据的卷通过 backup/redis-aof-entry.sh 安全转换
+#   redis-backup  每小时拉一份 RDB 上传，保留 48 份
+#
+# 恢复演练：python deploy/backup/pitr_drill.py（误删 → 恢复到指定时间点 → 回灌，记录 RPO / RTO）
+# 说明与演练记录：docs/backup-restore.md
+#
+# 限制：HA 编排（docker-compose.ha.yml）的 postgres-replica 仍是官方镜像，切主后新主库不会归档；
+# 两者叠加使用前需把 postgres-replica 也换成本镜像并加同样的归档参数（见 docs/backup-restore.md）。
+
+x-walg-image: &walg-image
+  image: hmdp-pg-walg:16.4
+  build: ./backup
+
+# WAL-G 与 aws cli 的连接参数（postgres 归档、pg-backup、redis-backup 共用）
+x-s3-env: &s3-env
+  AWS_ENDPOINT: "http://s3:8333"
+  AWS_ACCESS_KEY_ID: "${S3_ACCESS_KEY:-hmdp-backup}"
+  AWS_SECRET_ACCESS_KEY: "${S3_SECRET_KEY:-hmdp-backup-secret}"
+  AWS_REGION: us-east-1
+  AWS_DEFAULT_REGION: us-east-1
+  AWS_S3_FORCE_PATH_STYLE: "true"
+  WALG_S3_PREFIX: "s3://pg-backup/hmdp"
+  WALG_COMPRESSION_METHOD: lz4
+  TZ: Asia/Shanghai
+
+services:
+  s3:
+    restart: unless-stopped
+    image: chrislusf/seaweedfs:3.80
+    container_name: hmdp-s3
+    entrypoint: ["/bin/sh", "/backup/seaweedfs.sh"]
+    environment:
+      S3_ACCESS_KEY: "${S3_ACCESS_KEY:-hmdp-backup}"
+      S3_SECRET_KEY: "${S3_SECRET_KEY:-hmdp-backup-secret}"
+    ports:
+      - "${S3_PORT:-8333}:8333"
+    volumes:
+      - ./backup:/backup:ro
+      - s3-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 8333"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+
+  postgres:
+    <<: *walg-image
+    environment:
+      <<: *s3-env
+    # compose 合并时 command 整体替换：前半段与主编排相同，后半段是归档参数
+    command:
+      - postgres
+      - -c
+      - timezone=Asia/Shanghai
+      - -c
+      - log_timezone=Asia/Shanghai
+      - -c
+      - log_min_duration_statement=200
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      - -c
+      - pg_stat_statements.track=all
+      - -c
+      - max_connections=${PG_MAX_CONNECTIONS:-100}
+      - -c
+      - shared_buffers=${PG_SHARED_BUFFERS:-128MB}
+      - -c
+      - effective_cache_size=${PG_EFFECTIVE_CACHE_SIZE:-4GB}
+      - -c
+      - max_wal_size=${PG_MAX_WAL_SIZE:-1GB}
+      - -c
+      - wal_level=replica
+      - -c
+      - archive_mode=on
+      - -c
+      - archive_command=wal-g wal-push %p
+      - -c
+      - archive_timeout=${PG_ARCHIVE_TIMEOUT:-60}
+    depends_on:
+      s3: { condition: service_healthy }
+
+  pg-backup:
+    <<: *walg-image
+    restart: unless-stopped
+    container_name: hmdp-pg-backup
+    entrypoint: ["bash", "/backup/pg-backup.sh"]
+    environment:
+      <<: *s3-env
+      PGHOST: postgres
+      PGUSER: postgres
+      PGPASSWORD: "${POSTGRES_PASSWORD:-123456}"
+      PGDATABASE: hmdp
+      PGDATA: /var/lib/postgresql/data
+      BACKUP_INTERVAL_SECONDS: "${BACKUP_INTERVAL_SECONDS:-86400}"
+      BACKUP_RETAIN_FULL: "${BACKUP_RETAIN_FULL:-7}"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data:ro
+      - ./backup:/backup:ro
+    depends_on:
+      postgres: { condition: service_healthy }
+      s3: { condition: service_healthy }
+
+  redis:
+    # 包装脚本：已有数据卷第一次开 AOF 时先加载 RDB 再在线开启，避免以空 AOF 启动丢光数据（见脚本注释）
+    entrypoint: ["sh", "/backup/redis-aof-entry.sh"]
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
+    volumes:
+      - ./backup:/backup:ro
+
+  redis-backup:
+    <<: *walg-image
+    restart: unless-stopped
+    container_name: hmdp-redis-backup
+    entrypoint: ["bash", "/backup/redis-backup.sh"]
+    environment:
+      <<: *s3-env
+      REDIS_HOST: "${APP_REDIS_HOST:-redis}"
+      REDIS_PORT: "${APP_REDIS_PORT:-6379}"
+      REDIS_BACKUP_INTERVAL_SECONDS: "${REDIS_BACKUP_INTERVAL_SECONDS:-3600}"
+      REDIS_BACKUP_RETAIN: "${REDIS_BACKUP_RETAIN:-48}"
+    volumes:
+      - ./backup:/backup:ro
+    depends_on:
+      redis: { condition: service_healthy }
+      s3: { condition: service_healthy }
+
+volumes:
+  s3-data:
+    name: hmdp-s3-data
