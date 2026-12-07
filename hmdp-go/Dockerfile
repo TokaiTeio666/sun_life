@@ -13,7 +13,7 @@ RUN go mod download
 COPY . .
 RUN test -n "$SERVICE" && go build -trimpath -ldflags="-s -w" -o /out/app ./services/${SERVICE}
 
-FROM alpine:3.20
+FROM alpine:3.25
 # tzdata：容器 TZ=Asia/Shanghai，与 PostgreSQL 的 timezone 一致（timestamp 列按本地墙上时间读写）
 RUN apk add --no-cache tzdata ca-certificates && adduser -D -u 10001 app \
     && mkdir -p /data/upload/blogs && chown -R app /data
