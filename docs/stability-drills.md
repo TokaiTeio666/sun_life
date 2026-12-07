@@ -103,3 +103,37 @@ nginx 的 `max_fails=3 fail_timeout=10s` 把流量切到存活副本；token 在
 
 > 本机演练覆盖的是**进程/容器级故障恢复**。MySQL、Redis、Kafka 都是单节点，没有验证主从切换、
 > 分区不可用等场景；这些需要多机环境，属于批次 C/D 的验证范围。
+
+---
+
+## 6. Go 版生产化演练（2026-12-07，S1 / S2 验收）
+
+环境：Windows 11 + Docker Desktop，单机 compose（基础 + 监控 + 追踪 + 日志 + 备份编排），各服务 1 副本。脚本只依赖 Python 标准库，可重复执行。
+
+### 6.1 秒杀一致性：`python deploy/drills/seckill_consistency_drill.py`
+
+| 场景 | 做法 | 结果 |
+| --- | --- | --- |
+| crash | `HMDP_ENV=drill SECKILL_FAULT_EXIT_BEFORE_SEND=0.02`：Lua 扣减成功后、Kafka send 前按 2% 概率直接退出进程；800 库存持续抢购 | 174s 内进程被杀并重启 **11 次**；客户端拿到 780 个订单号，另有 128 个用户请求时进程被杀没拿到响应。收敛 36s 后：有效订单 792 = Redis 扣减 792 = DB 扣减 792，一人一单成立，**0 静默丢单**——崩溃窗口里的订单全部由 relay 从 outbox 补发 |
+| kafka-down | 放弃时间调到 60s，停掉 Kafka 后下单 10 笔 | 下单仍返回订单号、状态为排队中（0）；63s 后作废：状态 -1、Redis 库存回补到初始值、DB 写 10 条 `status=4` 占位且不扣库存；恢复 Kafka 后同一用户可重新抢购，作废订单没被迟到消息复活 |
+| drift | 直接改 Redis 库存 +5 / −3 | 对账 14s 内发现 gap=−5 / +3；默认只告警；开启 `SECKILL_RECONCILE_FIX=true` 后约 30s 修正回 DB 值，`reconcile_fixed_total` up=1 down=1 |
+
+### 6.2 时间点恢复：`python deploy/backup/pitr_drill.py`
+
+造 5000 笔已支付订单 → 记录 T → 误删 → 空实例拉最近全量 + 回放 WAL 到 T（3.7s 就绪）→ 核对 5000/5000 → 回灌生产库，行内容一致。
+**RTO 4.6s**；逻辑误删 RPO = 0；误删时距上次归档 52s（主库整机丢失时的数据丢失上限为 `archive_timeout` = 60s）。见 [backup-restore.md](backup-restore.md)。
+
+### 6.3 可观测与服务治理：`python deploy/drills/observability_drill.py`
+
+| 场景 | 结果 |
+| --- | --- |
+| logs | 带自造 traceparent 下单：3s 后 Loki 按 traceId 查到访问日志与「秒杀订单批量落库」日志（`traceIds` 含该请求）；Jaeger 查到同一链路；Grafana 中 Loki ↔ Jaeger 互相跳转已配置 |
+| alert | Redis 库存 +7 制造 gap=−7：**P0 SeckillOversellRisk 90s 内送达** im-webhook，走紧急通道、带 runbook 链接；改回后 60s 收到恢复通知 |
+| degrade | 8 线程持续请求 `/blog/likes/{id}` 与 `/blog/hot`，停掉 user-service：熔断 1.2s 后打开，停机期间 **0 错误**，P99 29.4ms → 29.1ms（过渡期 27.3ms，300ms 超时约束无长尾），返回降级数据；user-service 恢复健康后熔断 0.5s 关闭；强制降级开关生效后不再调用 user-service |
+
+### 6.4 过程中发现的问题
+
+- **给已有 RDB 卷开 AOF 丢数据**：第一次叠加备份编排时 Redis 以空 AOF 启动，7 万多个 key 消失；从数据卷抢救出 `dump.rdb` 恢复 72661 个 key，
+  修复为 `deploy/backup/redis-aof-entry.sh`（先加载 RDB 再在线开 AOF）。HA 编排有同样的坑，见 [backup-restore.md](backup-restore.md) 第 4 节。
+- **crash 场景一度看到 0 订单**：进程反复崩溃导致消费组持续 rebalance，收敛判断只看 outbox 不够，需同时等消费积压归零。
+- 第 5 节「Kafka 停机超过 120 秒或进程崩溃需要 Outbox」已由 6.1 的 crash / kafka-down 场景验证关闭。

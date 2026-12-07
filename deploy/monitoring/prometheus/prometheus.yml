@@ -7,6 +7,12 @@ global:
 rule_files:
   - /etc/prometheus/rules/*.yml
 
+# 告警发给 Alertmanager（路由、分组、静默、升级见 monitoring/alertmanager/alertmanager.yml）
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: [alertmanager:9093]
+
 scrape_configs:
   # 应用：4 个 Go 微服务。Docker DNS 把服务名解析为该服务所有副本 IP，扩缩容后 15s 内自动发现。
   # job 名沿用 hmdp-app，告警规则与 Grafana 面板不用改；按服务区分用 application 标签
@@ -52,3 +58,7 @@ scrape_configs:
   - job_name: prometheus
     static_configs:
       - targets: [localhost:9090]
+
+  - job_name: alertmanager
+    static_configs:
+      - targets: [alertmanager:9093]

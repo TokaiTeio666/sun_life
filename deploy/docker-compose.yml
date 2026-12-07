@@ -24,12 +24,12 @@ x-go-health: &go-health
 x-go-service: &go-service
   restart: unless-stopped
   depends_on:
-    postgres: { condition: service_healthy }
+    migrate: { condition: service_completed_successfully }
     redis: { condition: service_healthy }
     kafka: { condition: service_healthy }
 
 services:
-  # ---------- PostgreSQL 16（首次启动自动导入 hmdp.sql 并建表） ----------
+  # ---------- PostgreSQL 16（表结构由下面的 migrate 任务创建） ----------
   postgres:
     restart: unless-stopped
     image: postgres:16.4
@@ -48,7 +48,7 @@ services:
       # 慢查询日志（容量基线与瓶颈定位用）：超过 200ms 的语句写入日志
       - -c
       - log_min_duration_statement=200
-      # 语句级统计：postgres-exporter 的 stat_statements 采集器读取（hmdp.sql 里 CREATE EXTENSION）
+      # 语句级统计：postgres-exporter 的 stat_statements 采集器读取（基线迁移里 CREATE EXTENSION）
       - -c
       - shared_preload_libraries=pg_stat_statements
       - -c
@@ -66,10 +66,8 @@ services:
       - "${PG_PORT:-5433}:5432"
     volumes:
       - postgres-data:/var/lib/postgresql/data
-      # 首次启动自动建表导数据（仅数据目录为空时执行）
-      - ./db/hmdp.sql:/docker-entrypoint-initdb.d/hmdp.sql:ro
     healthcheck:
-      # 走 TCP：initdb 导入 hmdp.sql 期间的临时实例只监听 unix socket，导入完成前不会误报就绪
+      # 走 TCP：initdb 期间的临时实例只监听 unix socket，初始化完成前不会误报就绪
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d hmdp"]
       interval: 10s
       timeout: 5s
@@ -122,6 +120,22 @@ services:
       interval: 10s
       timeout: 5s
       retries: 12
+
+  # ---------- 数据库迁移（一次性任务，hmdp-go/migrations） ----------
+  # 业务服务等它成功退出后才启动；业务服务自身不做迁移（多副本并发迁移有风险）。
+  # 空库时顺带导入演示数据（HMDP_SEED=false 关闭）。已由旧版 hmdp.sql 初始化的库：基线迁移是幂等的，只登记版本。
+  # 手动执行：docker compose -f deploy/docker-compose.yml run --rm migrate status
+  migrate:
+    build:
+      context: ../hmdp-go
+      args: { SERVICE: migrate, GOPROXY: "${GOPROXY:-https://goproxy.cn,direct}" }
+    environment:
+      PG_DSN: "postgres://postgres:${POSTGRES_PASSWORD:-123456}@${APP_PG_ADDR:-postgres:5432}/hmdp?sslmode=disable"
+      HMDP_SEED: "${HMDP_SEED:-true}"
+      TZ: Asia/Shanghai
+    restart: "no"
+    depends_on:
+      postgres: { condition: service_healthy }
 
   # ---------- 应用：4 个 Go 微服务（hmdp-go/） ----------
   # 无状态、可各自水平扩展，例如只扩秒杀：docker compose -f deploy/docker-compose.yml up -d --scale seckill-service=3
@@ -195,7 +209,7 @@ services:
       <<: *go-health
       test: ["CMD", "wget", "-qO-", "http://localhost:9093/actuator/health"]
     depends_on:
-      postgres: { condition: service_healthy }
+      migrate: { condition: service_completed_successfully }
       redis: { condition: service_healthy }
       kafka: { condition: service_healthy }
       user-service: { condition: service_healthy }
@@ -214,6 +228,14 @@ services:
       SECKILL_SOLDOUT_FLAG: "${SECKILL_SOLDOUT_FLAG:-true}"
       # 订单号生成：local = 本地发号；redis = 每个订单号一次 Redis INCR
       ORDER_ID_MODE: "${ORDER_ID_MODE:-local}"
+      # outbox：写入超过 RESEND_AFTER 仍未确认的订单消息由 relay 重发，超过 GIVEUP 作废并回补库存
+      SECKILL_OUTBOX_RESEND_AFTER_SECONDS: "${SECKILL_OUTBOX_RESEND_AFTER_SECONDS:-20}"
+      SECKILL_OUTBOX_GIVEUP_SECONDS: "${SECKILL_OUTBOX_GIVEUP_SECONDS:-300}"
+      # 库存对账：默认只导出 hmdp_seckill_stock_gap 并告警；true = 静默窗口内连续 3 轮不一致时以 DB 为准修正 Redis
+      SECKILL_RECONCILE_FIX: "${SECKILL_RECONCILE_FIX:-false}"
+      # 故障演练：HMDP_ENV=drill 时 SECKILL_FAULT_EXIT_BEFORE_SEND 才生效（Lua 成功后按概率退出进程）
+      HMDP_ENV: "${HMDP_ENV:-}"
+      SECKILL_FAULT_EXIT_BEFORE_SEND: "${SECKILL_FAULT_EXIT_BEFORE_SEND:-0}"
     healthcheck:
       <<: *go-health
       test: ["CMD", "wget", "-qO-", "http://localhost:9094/actuator/health"]

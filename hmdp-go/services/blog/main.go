@@ -56,7 +56,15 @@ func run() error {
 	go bc.Run(ctx)
 	auth := web.NewAuth(rdb, bc, config.Seconds("LOGIN_LOCAL_CACHE_SECONDS", 15), config.Int("LOGIN_LOCAL_CACHE_MAX_SIZE", 200000))
 
-	users := newUserClient(config.Str("USER_SERVICE_URL", "http://127.0.0.1:8091"))
+	users := newUserClient(config.Str("USER_SERVICE_URL", "http://127.0.0.1:8091"), userClientConfig{
+		Timeout:       config.Millis("USER_CLIENT_TIMEOUT_MS", 300),
+		BreakerOpen:   config.Seconds("USER_CLIENT_BREAKER_OPEN_SECONDS", 30),
+		FallbackTTL:   config.Seconds("USER_CLIENT_FALLBACK_TTL_SECONDS", 60),
+		FallbackSize:  config.Int("USER_CLIENT_FALLBACK_MAX_SIZE", 100000),
+		RetryRatio:    config.Float("USER_CLIENT_RETRY_RATIO", 0.1),
+		RetryMaxBurst: 10,
+	})
+	go users.watchDegrade(ctx, rdb, bc)
 	feed := &feedService{
 		db:            db,
 		rdb:           rdb,

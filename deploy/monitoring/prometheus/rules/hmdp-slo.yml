@@ -1,0 +1,76 @@
+# SLO 与多窗口燃烧率告警（S2-2）
+#
+# 错误预算 = 1 − 目标。燃烧率 = 实际错误率 / 错误预算：燃烧率 1 表示 30 天刚好用完预算。
+# 采用 Google SRE Workbook 的多窗口组合：长窗口确认「确实在烧」，短窗口确认「现在还在烧」（恢复后告警尽快消失）。
+#   快烧：1h 与 5m 燃烧率都 > 14.4（1 小时烧掉 30 天预算的 2%）→ P1，立即处理
+#   慢烧：6h 与 30m 燃烧率都 > 6  （6 小时烧掉 30 天预算的 5%）→ P2，工作时间处理
+#
+# SLI 定义与取舍见 docs/runbook/slo.md。
+
+groups:
+  - name: hmdp-slo-recording
+    rules:
+      # ---- SLI 1：核心读接口可用性，目标 99.9%（错误 = 5xx，含过载 503）----
+      - record: hmdp:slo_read_errors:ratio_rate5m
+        expr: |
+          sum(rate(http_server_requests_seconds_count{job="hmdp-app", uri=~"/shop/\\{id\\}|/blog/hot", status=~"5.."}[5m]))
+          / clamp_min(sum(rate(http_server_requests_seconds_count{job="hmdp-app", uri=~"/shop/\\{id\\}|/blog/hot"}[5m])), 1e-9)
+      - record: hmdp:slo_read_errors:ratio_rate30m
+        expr: |
+          sum(rate(http_server_requests_seconds_count{job="hmdp-app", uri=~"/shop/\\{id\\}|/blog/hot", status=~"5.."}[30m]))
+          / clamp_min(sum(rate(http_server_requests_seconds_count{job="hmdp-app", uri=~"/shop/\\{id\\}|/blog/hot"}[30m])), 1e-9)
+      - record: hmdp:slo_read_errors:ratio_rate1h
+        expr: |
+          sum(rate(http_server_requests_seconds_count{job="hmdp-app", uri=~"/shop/\\{id\\}|/blog/hot", status=~"5.."}[1h]))
+          / clamp_min(sum(rate(http_server_requests_seconds_count{job="hmdp-app", uri=~"/shop/\\{id\\}|/blog/hot"}[1h])), 1e-9)
+      - record: hmdp:slo_read_errors:ratio_rate6h
+        expr: |
+          sum(rate(http_server_requests_seconds_count{job="hmdp-app", uri=~"/shop/\\{id\\}|/blog/hot", status=~"5.."}[6h]))
+          / clamp_min(sum(rate(http_server_requests_seconds_count{job="hmdp-app", uri=~"/shop/\\{id\\}|/blog/hot"}[6h])), 1e-9)
+
+      # ---- SLI 2：秒杀下单结果确定性，目标 99.9%（坏 = outbox 最老条目滞留超过 60s，用户一直看到「排队中」）----
+      # 每个评估周期记 0 / 1，窗口内取平均 = 坏时间占比
+      - record: hmdp:slo_seckill_outbox_bad
+        expr: max(hmdp_seckill_outbox_oldest_seconds) > bool 60
+      - record: hmdp:slo_seckill_outbox_bad:ratio5m
+        expr: avg_over_time(hmdp:slo_seckill_outbox_bad[5m])
+      - record: hmdp:slo_seckill_outbox_bad:ratio30m
+        expr: avg_over_time(hmdp:slo_seckill_outbox_bad[30m])
+      - record: hmdp:slo_seckill_outbox_bad:ratio1h
+        expr: avg_over_time(hmdp:slo_seckill_outbox_bad[1h])
+      - record: hmdp:slo_seckill_outbox_bad:ratio6h
+        expr: avg_over_time(hmdp:slo_seckill_outbox_bad[6h])
+
+  - name: hmdp-slo-alerts
+    rules:
+      - alert: SloReadAvailabilityFastBurn
+        expr: hmdp:slo_read_errors:ratio_rate1h > (14.4 * 0.001) and hmdp:slo_read_errors:ratio_rate5m > (14.4 * 0.001)
+        for: 2m
+        labels: {severity: P1, slo: read-availability}
+        annotations:
+          summary: "核心读接口错误率 {{ $value | humanizePercentage }}（1h），按此速度 2 天烧完 30 天错误预算"
+          runbook_url: "https://github.com/TokaiTeio666/sun_life/blob/master/docs/runbook/slo.md#核心读接口可用性"
+
+      - alert: SloReadAvailabilitySlowBurn
+        expr: hmdp:slo_read_errors:ratio_rate6h > (6 * 0.001) and hmdp:slo_read_errors:ratio_rate30m > (6 * 0.001)
+        for: 15m
+        labels: {severity: P2, slo: read-availability}
+        annotations:
+          summary: "核心读接口错误率 {{ $value | humanizePercentage }}（6h），持续消耗错误预算"
+          runbook_url: "https://github.com/TokaiTeio666/sun_life/blob/master/docs/runbook/slo.md#核心读接口可用性"
+
+      - alert: SloSeckillDeterminismFastBurn
+        expr: hmdp:slo_seckill_outbox_bad:ratio1h > (14.4 * 0.001) and hmdp:slo_seckill_outbox_bad:ratio5m > (14.4 * 0.001)
+        for: 2m
+        labels: {severity: P1, slo: seckill-determinism}
+        annotations:
+          summary: "过去 1 小时有 {{ $value | humanizePercentage }} 的时间秒杀订单滞留在 outbox 超过 60s"
+          runbook_url: "https://github.com/TokaiTeio666/sun_life/blob/master/docs/runbook/slo.md#秒杀下单结果确定性"
+
+      - alert: SloSeckillDeterminismSlowBurn
+        expr: hmdp:slo_seckill_outbox_bad:ratio6h > (6 * 0.001) and hmdp:slo_seckill_outbox_bad:ratio30m > (6 * 0.001)
+        for: 15m
+        labels: {severity: P2, slo: seckill-determinism}
+        annotations:
+          summary: "过去 6 小时有 {{ $value | humanizePercentage }} 的时间秒杀订单滞留在 outbox 超过 60s"
+          runbook_url: "https://github.com/TokaiTeio666/sun_life/blob/master/docs/runbook/slo.md#秒杀下单结果确定性"

@@ -3,7 +3,7 @@
 """
 压测造数：把数据量灌到接近上线的规模（默认 100 万用户 / 10 万店铺 / 1000 万订单）。
 
-课程自带的 hmdp.sql 只有十几家店、一千个用户，全部数据都在内存里，索引只有一两层，
+课程自带的演示数据（hmdp-go/migrations/seed/demo.sql）只有十几家店、一千个用户，全部数据都在内存里，索引只有一两层，
 在这上面测出的读性能和秒杀落库性能都偏乐观。容量基线（阶段 3-1）要在灌好数据的库上测。
 
 用法（在项目根目录；被测环境已用 docker compose 启动）：
@@ -70,7 +70,7 @@ VOUCHER_LIMIT = 999998       # 999999 是 component-bench.sh 的压测券
 ORDER_SEED_FLAG = 0x80000000  # 造数订单 id 的序列号最高位置 1，与 RedisIdWorker 生成的 id 永不冲突
 ALL_STEPS = ["user", "user_info", "shop", "voucher", "blog", "follow", "order", "redis-geo", "redis-feed"]
 
-# 造数与基线依赖的二级索引（deploy/db/hmdp.sql）。手工建的库可能缺索引：
+# 造数与基线依赖的二级索引（hmdp-go/migrations/00001_baseline.sql）。手工建的库可能缺索引：
 # 缺 idx_* 时读 SQL 会退化成全表扫描，缺 uk_user_follow 时关注步骤的 ON CONFLICT DO NOTHING 不会去重。
 # 只检查本次要跑的步骤对应的索引。
 REQUIRED_INDEXES = [
@@ -456,7 +456,7 @@ class Seeder:
             missing = [f"{t}.{i}" for t, i in needed if (t, i) not in present]
             if missing:
                 die("缺少索引：" + ", ".join(missing) +
-                    "\n  建表脚本 deploy/db/hmdp.sql 里已有这些索引：新建 PG 数据卷会自动执行；\n"
+                    "\n  基线迁移 hmdp-go/migrations/00001_baseline.sql 里有这些索引：新建 PG 数据卷时由 migrate 任务自动创建；\n"
                     "  已有的库请手工执行其中对应的 CREATE INDEX（或 docker compose down -v 清空数据卷后重建）。\n"
                     "  缺少 uk_user_follow 时 ON CONFLICT DO NOTHING 不会去重，关注数据会出现重复行。")
 

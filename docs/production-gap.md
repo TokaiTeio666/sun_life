@@ -5,6 +5,9 @@
 > 2. 按「能对真实用户、真实钱、真实故障负责」的标准，距离生产级还差哪些能力。
 >
 > 本文是**评估与路线**，不是现状说明书；各项能力的实现细节以对应文档为准（见文末证据索引）。
+>
+> **进度（2026-12-07）**：S0（文档对齐、CI）与 S1（秒杀 outbox、库存对账、PG PITR 备份、schema 迁移）、S2（日志聚合、告警闭环、服务治理）已完成，
+> 下文表格中已完成的项标注「✅ 已完成」并给出验收结果；执行计划见 [../plan/production-readiness-plan.md](../plan/production-readiness-plan.md)。
 
 ---
 
@@ -30,9 +33,9 @@
 | 缓存 | Redis + 逻辑过期 / 互斥锁 | **本地缓存 + Redis 多级**、布隆过滤器、TTL 抖动、Pub/Sub 跨副本失效 |
 | Feed | 推模式写扩散 | **推拉结合**：大 V 发件箱 + 普通用户收件箱，Kafka 异步分发 |
 | 高可用 | 全部单点 | Redis 哨兵、PG 主从 + 仲裁、Kafka 3 副本（`docker-compose.ha.yml`） |
-| 可观测性 | 无 | Prometheus + Grafana + 告警规则 + OpenTelemetry → Jaeger |
-| 质量保障 | 无 | 压测脚本、容量基线、故障演练脚本、冒烟测试、少量单元测试 |
-| 代码规模 | 课程源码 | Go 约 5,300 行（不含测试），8 个测试文件 |
+| 可观测性 | 无 | Prometheus + Grafana + Alertmanager（分级路由到 IM）+ OpenTelemetry → Jaeger + Loki 日志聚合 |
+| 质量保障 | 无 | CI（vet / test / lint / 冒烟）、压测脚本、容量基线、故障与一致性演练脚本、单元测试 |
+| 代码规模 | 课程源码 | Go 约 6,400 行（不含测试），11 个测试文件 |
 | 部署 | 本地 IDE / 单容器 | docker compose 一键启动、多阶段镜像、按服务 `--scale` |
 
 ---
@@ -48,16 +51,18 @@
   - seckill：秒杀瞬时写流量，可独立扩容与限流。
 - 应用无状态：token 存 Redis，文件走共享卷，定时任务用分布式锁互斥。
 - 网关（nginx）：按路径前缀路由、上游负载均衡、keep-alive、秒杀按 IP 限流、gzip 与静态缓存。
-- **边界**：4 个服务共用一个 PG 实例，只按表划分归属；服务间只有 1 处 HTTP 调用（blog → user），没有服务发现、配置中心、RPC 框架、分布式事务。
+- **边界**：4 个服务共用一个 PG 实例，只按表划分归属；服务间只有 1 处 HTTP 调用（blog → user，已加超时 / 重试预算 / 熔断 / 降级），没有服务发现、配置中心、RPC 框架、分布式事务。
 
 ### 3.2 秒杀与消息可靠性
 
 - Lua 原子完成「校验库存 + 一人一单 + 扣减」，Redis 扛瞬时流量；
 - Kafka 异步下单：`userId` 作 key 保证同用户分区内有序；手动提交 offset；订单主键幂等；
 - 消费端批量拉取 + 按券聚合，把热点行 UPDATE 从「每单一次」降到约 24 单一次；批量失败降级逐条；
-- 生产重试 10 次（覆盖一次 broker 选主），最终失败进入 DLT；发送失败回滚 Redis 库存并把订单状态写 `-1`；
-- 超时关单：部分索引 + `FOR UPDATE SKIP LOCKED` 批量处理，库存回补按券聚合；
-- 已知窗口：Lua 扣减成功、Kafka 发送前进程崩溃，仍可能出现「扣了库存没有订单」，需要 outbox 彻底解决。
+- 消费失败重试后进入 DLT；
+- **Redis outbox**：Lua 扣减时原子写入 `seckill:outbox`，投递确认后删除；relay 重发超过 20s 未确认的条目，超过 5 分钟仍发不出去则作废订单（DB 写占位、回补库存），
+  消除了「扣了库存、进程崩溃、没有订单」的窗口（演练：11 次在 Lua 与 send 之间 kill 进程，0 静默丢单）；
+- **库存对账**：每 15s 计算 `DB − Redis − outbox`，差异告警，可开启以 DB 为准自动修正；
+- 超时关单：部分索引 + `FOR UPDATE SKIP LOCKED` 批量处理，库存回补按券聚合。
 
 ### 3.3 缓存体系
 
@@ -83,7 +88,9 @@
 - 部分索引优化未支付订单扫描；
 - `COPY` 批量落库；`SKIP LOCKED` 批量关单；
 - 主从异步流复制 + `target_session_attrs=read-write` 多主机 DSN；
-- `pg_stat_statements`、慢查询、连接数、锁等待接入监控。
+- `pg_stat_statements`、慢查询、连接数、锁等待接入监控；
+- goose 版本化迁移（一次性 `migrate` 容器，业务服务等其成功后启动）；
+- WAL-G 全量 + WAL 归档到 S3 兼容存储，可恢复到任意时间点（演练 RTO 4.6s，RPO ≤ 60s）。
 
 ### 3.6 高可用
 
@@ -99,16 +106,17 @@
 ### 3.7 可观测性
 
 - Prometheus 指标：HTTP、PG、Redis、Kafka，以及秒杀各结果、库存差、DLT、过载拒绝、Feed 推送等业务指标；
-- Grafana 总览面板、Prometheus 告警规则；
+- Grafana 总览面板、Prometheus 告警规则、SLO 多窗口燃烧率告警；
+- Alertmanager 按 P0 / P1 / P2 路由、分组、抑制，经适配器送到飞书 / 企业微信 / 钉钉，每条 P0 / P1 告警带处理手册（`docs/runbook/`）；
 - OpenTelemetry 全链路：HTTP / PG / Redis / 服务间 / Kafka 消息头，Jaeger 可查；
-- 错误日志带 `traceId`。
+- 结构化日志自动带 `traceId`，Loki 聚合，Grafana 中日志与链路互相跳转（含异步落库那一批）。
 
 ### 3.8 验证体系
 
 - JMeter 压测脚本与容量基线报告（组件上限、单实例拐点、安全容量）；
-- 42 项端到端冒烟测试（全部经网关）；
-- 故障演练脚本与演练记录；
-- 8 个 Go 单元测试文件（布隆哈希对齐、错误分类、指标路由、Feed、发号等）。
+- 42 项端到端冒烟测试（全部经网关），GitHub Actions CI 每次提交运行 vet / test / lint / 冒烟；
+- 故障演练脚本与演练记录：存储切换、秒杀一致性（崩溃 / Kafka 不可用 / 库存漂移）、PITR、可观测与降级；
+- 11 个 Go 单元测试文件（布隆哈希对齐、错误分类、指标路由、Feed、发号、outbox、日志、熔断降级等）。
 
 ---
 
@@ -124,11 +132,11 @@
 | 维度 | 原版 | 当前 | 生产目标 |
 | --- | --- | --- | --- |
 | 业务闭环 | L1 | L1 | L4 |
-| 数据一致性 | L1 | L2 | L4 |
+| 数据一致性 | L1 | L3（S1 后） | L4 |
 | 分布式部署 | L1 | L2 | L4 |
 | 安全与合规 | L1 | L1 | L4 |
-| 可观测与运维 | L1 | L2.5 | L4 |
-| 工程化与交付 | L1 | L1.5 | L4 |
+| 可观测与运维 | L1 | L3（S2 后） | L4 |
+| 工程化与交付 | L1 | L2（有 CI，无 K8s / 灰度） | L4 |
 | 容量与成本 | L1 | L2 | L4 |
 
 ### 4.1 业务闭环
@@ -147,11 +155,11 @@
 
 | 现状 | 风险 | 生产做法 |
 | --- | --- | --- |
-| Lua 扣减与 Kafka 发送之间的崩溃窗口 | 扣了库存没有订单 | **Outbox / 本地消息表** + 补偿任务 |
-| Go 版未迁移库存对账任务 | Redis 异步复制丢写后只能靠 DB 条件兜底 | 定时以 DB 为准修正 Redis，差异告警 |
+| ✅ 已完成：Redis outbox + relay 重发 + 超时作废 | — | Lua 与 send 之间 kill 进程 11 次，0 静默丢单（[behavior-changes.md](behavior-changes.md)） |
+| ✅ 已完成：库存对账（gap = DB − Redis − outbox），可自动修正 | — | 演练制造 −5 / +3 差异，分钟级发现并修正 |
 | PG 默认异步复制 | 切换时 RPO ≈ 复制延迟 | 关键业务同步复制 + 多从库，或云 RDS |
-| 无备份与恢复演练 | 误删/磁盘故障不可恢复 | 全量 + WAL 归档（PITR），定期恢复演练 |
-| 无 schema 迁移工具 | 多环境结构漂移 | Flyway / Atlas / Liquibase，迁移可回滚 |
+| ✅ 已完成：WAL-G 全量 + WAL 归档（单机编排），Redis RDB 定时备份 | HA 编排的主从尚未接入 WAL-G | 删表后恢复到指定时间点，RTO 4.6s（[backup-restore.md](backup-restore.md)） |
+| ✅ 已完成：goose 迁移（基线 + 一次性 migrate 容器） | 回滚只到 down 脚本覆盖的范围 | 新环境与已有库都可重复执行 |
 | 服务共库、按表划分 | 拆库时才暴露跨服务事务 | 明确事务边界、最终一致 + 补偿，或 Saga |
 
 ### 4.3 分布式部署
@@ -162,7 +170,7 @@
 | nginx 静态 upstream + Docker DNS | 扩缩容后需重启网关 | K8s Service / Ingress，服务发现与配置中心 |
 | pg-monitor 单脚本仲裁 | 仲裁者与主库网络分区时误切 | Patroni + etcd，或云托管数据库 |
 | Redis 单主 + 哨兵 | 写能力与容量受单主限制 | 成为瓶颈后上 Cluster（Lua 需 hash tag 改造） |
-| 服务间只有 2s 超时 | 下游故障会拖慢上游 | 熔断、重试预算、舱壁隔离、降级开关 |
+| ✅ 已完成：服务间 300ms 超时 + 10% 重试预算 + 熔断 + 降级开关 | 只覆盖唯一的 blog → user 调用 | 停掉 user-service，blog 接口 0 错误、P99 不变 |
 | 手动 `--scale` | 流量突增无法自动应对 | HPA / KEDA 按 QPS、CPU、消费 lag 扩缩 |
 | 单机无多地容灾 | 区域故障不可用 | 多活/冷备、流量调度、数据复制 |
 
@@ -180,9 +188,9 @@
 
 | 现状 | 风险 | 生产做法 |
 | --- | --- | --- |
-| 有指标与追踪，无日志聚合 | 排查仍靠 `docker logs` | Loki / ELK，结构化日志统一 traceId |
-| 有告警规则，无 Alertmanager | 告警不路由、不升级 | 路由、分组、静默、值班与升级策略 |
-| 有 SLO 方法论，未落地闭环 | 无法用错误预算驱动发布 | SLO 定义、错误预算、发布门禁 |
+| ✅ 已完成：Loki + Promtail，日志统一带 traceId | 单机 Loki，未做长期存储 | 按 traceId 串起访问日志、异步落库日志与 Jaeger 链路 |
+| ✅ 已完成：Alertmanager 分级路由 → IM，runbook | 无电话 / 升级到人的值班系统 | P0 告警 90s 送达且带处理手册，恢复后发恢复通知 |
+| ✅ 已完成：SLO 燃烧率告警 | 错误预算尚未接入发布门禁 | — |
 | 无变更管理与发布审批 | 高风险变更直接上线 | 变更单、灰度、回滚预案、复盘模板 |
 | 文档存在漂移 | 误导排查 | 文档随代码评审更新，关键指标以代码为准 |
 
@@ -193,9 +201,9 @@
 
 | 现状 | 风险 | 生产做法 |
 | --- | --- | --- |
-| 无 CI（无 `.github/`） | 测试、构建、镜像全靠本地 | GitHub Actions：vet / test / lint / build / 镜像推送 |
+| ✅ 已完成：GitHub Actions（vet / test / golangci-lint / govulncheck / compose 冒烟） | 未设分支保护、无镜像推送 | — |
 | 测试以冒烟为主 | 回归靠人工，改动易破坏行为 | 单元 + 集成 + 契约测试，覆盖率与关键路径门禁 |
-| 无静态检查与依赖更新 | 代码质量与漏洞随时间劣化 | golangci-lint、Dependabot / Renovate |
+| 无依赖自动更新；Go 1.23 有已知漏洞（govulncheck） | 漏洞随时间劣化 | 升级 Go 工具链、Dependabot / Renovate |
 | 无灰度与一键回滚 | 故障影响全量 | 金丝雀、特性开关、蓝绿或滚动 + 自动回滚 |
 | 无 IaC | 环境靠手写 compose，易漂移 | Terraform / Helm / Kustomize |
 | 接口文档为 Markdown + Postman | 无契约校验 | OpenAPI 规范 + 生成客户端 + 契约测试 |
@@ -219,19 +227,19 @@
 
 | 事项 | 内容 | 验收标准 |
 | --- | --- | --- |
-| Outbox | 秒杀扣减成功后先写本地消息表，再由 relay 投递 Kafka；消费者幂等 | 在 Lua 与 send 之间 kill 进程，重启后订单要么落库、要么库存回滚，无静默丢单 |
-| 库存对账 | 迁移 `SeckillStockGapSampler`：定时比对 DB 与 Redis，差异告警并可按 DB 修正 | 演练中制造 Redis 丢写，能在 N 分钟内发现并修正，指标可见 |
-| 备份恢复 | PG 全量 + WAL 归档，Redis RDB/AOF 备份 | 完成一次「删库 → 恢复到指定时间点」演练并记录耗时 |
+| ✅ Outbox | 秒杀扣减成功后先写本地消息表，再由 relay 投递 Kafka；消费者幂等 | 在 Lua 与 send 之间 kill 进程，重启后订单要么落库、要么库存回滚，无静默丢单 |
+| ✅ 库存对账 | 迁移 `SeckillStockGapSampler`：定时比对 DB 与 Redis，差异告警并可按 DB 修正 | 演练中制造 Redis 丢写，能在 N 分钟内发现并修正，指标可见 |
+| ✅ 备份恢复 | PG 全量 + WAL 归档，Redis RDB/AOF 备份 | 完成一次「删库 → 恢复到指定时间点」演练并记录耗时 |
 
 ### P1：工程化与可运维（让系统“可交付”）
 
 | 事项 | 内容 | 验收标准 |
 | --- | --- | --- |
-| CI | GitHub Actions：`go vet`、`go test`、golangci-lint、镜像构建、compose 冒烟 | PR 必须通过检查才能合并；一键产出镜像 |
-| 日志聚合 | 结构化日志 + traceId，Loki/ELK 采集 | 按 traceId 能在日志平台串起一次请求 |
-| 告警闭环 | Alertmanager 路由 + SLO 告警 + 值班文档 | 人为制造 DLT 堆积/库存差异，告警能在分钟级送达 |
+| ✅ CI（分支保护待开启） | GitHub Actions：`go vet`、`go test`、golangci-lint、镜像构建、compose 冒烟 | PR 必须通过检查才能合并；一键产出镜像 |
+| ✅ 日志聚合 | 结构化日志 + traceId，Loki/ELK 采集 | 按 traceId 能在日志平台串起一次请求 |
+| ✅ 告警闭环 | Alertmanager 路由 + SLO 告警 + 值班文档 | 人为制造 DLT 堆积/库存差异，告警能在分钟级送达 |
 | K8s 部署 | Helm/Kustomize、探针、PDB、HPA | 滚动发布不中断；按 CPU/消费 lag 自动扩缩 |
-| 服务治理 | 服务间超时 + 重试预算 + 熔断 + 降级开关 | 停掉 user-service，blog 接口降级而非雪崩 |
+| ✅ 服务治理 | 服务间超时 + 重试预算 + 熔断 + 降级开关 | 停掉 user-service，blog 接口降级而非雪崩 |
 
 ### P2：安全、业务与容量（让系统“敢用”）
 
@@ -269,7 +277,7 @@
 1. 原方案有什么问题（Redis Stream 单线程、无重试/死信、消息在内存）；
 2. 改成了什么，为什么这样设计（削峰、分区有序、批量聚合、幂等）；
 3. 数据证明（吞吐、P99、积压追平时间、0 超卖/0 重复）；
-4. 主动说边界与下一个改进（outbox、对账、跨机部署）。
+4. 主动说边界与下一个改进（跨机部署、K8s、同步复制、安全基线）。
 
 ---
 
@@ -286,7 +294,10 @@
 | 已解决问题与根因 | [solved-problems.md](solved-problems.md) |
 | 容量基线实测 | [capacity-baseline-report.md](capacity-baseline-report.md) |
 | 阶段 3 技术方案 | [../plan/phase3-architecture-plan.md](../plan/phase3-architecture-plan.md) |
-| 代码规模与测试 | `hmdp-go/`（约 5,300 行非测试 Go 代码，8 个测试文件） |
+| 代码规模与测试 | `hmdp-go/`（约 6,400 行非测试 Go 代码，11 个测试文件） |
+| 备份与恢复 | [backup-restore.md](backup-restore.md) |
+| 告警处理手册 | [runbook/](runbook/README.md) |
+| 一致性 / PITR / 可观测演练 | `deploy/drills/seckill_consistency_drill.py`、`deploy/backup/pitr_drill.py`、`deploy/drills/observability_drill.py` |
 | 冒烟测试 | `hmdp-go/scripts/smoke_test.py`（42 项） |
 | 故障演练脚本 | `deploy/ha/failover_drill.py` |
 | 告警规则 | `deploy/monitoring/prometheus/rules/hmdp-alerts.yml` |

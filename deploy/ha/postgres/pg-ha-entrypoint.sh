@@ -10,7 +10,7 @@
 #
 # 决策表：
 #   数据目录为空 + 对端是主库              → pg_basebackup 全量复制，作为从库启动
-#   数据目录为空 + INITIAL_ROLE=primary    → 官方流程 initdb + 导入 hmdp.sql，作为主库启动
+#   数据目录为空 + INITIAL_ROLE=primary    → 官方流程 initdb，作为主库启动（表结构由 migrate 任务创建）
 #   数据目录为空 + INITIAL_ROLE=standby    → 等对端主库就绪后全量复制
 #   本地是从库（有 standby.signal）        → 直接启动，继续跟随对端
 #   本地是主库 + 对端也是主库：

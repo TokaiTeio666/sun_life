@@ -67,9 +67,23 @@ func run() error {
 		rdb:     rdb,
 		ids:     newIDWorker(rdb, config.Str("ORDER_ID_MODE", "local")),
 		soldOut: localcache.New[int64, struct{}](soldOutCacheName, 100000, soldOutTTL, bc, parseInt64),
+		outbox: outboxConfig{
+			ResendAfter: config.Seconds("SECKILL_OUTBOX_RESEND_AFTER_SECONDS", 20),
+			GiveUp:      config.Seconds("SECKILL_OUTBOX_GIVEUP_SECONDS", 300),
+			Batch:       config.Int("SECKILL_OUTBOX_BATCH", 500),
+		},
 	}
-	svc.writer = kafkax.NewAsyncWriter(brokers, keys.SeckillOrderTopic, svc.onSendFailure)
+	// 故障注入只在演练环境生效，避免误配到生产
+	if config.Str("HMDP_ENV", "") == "drill" {
+		svc.faultExitBeforeSend = config.Float("SECKILL_FAULT_EXIT_BEFORE_SEND", 0)
+		if svc.faultExitBeforeSend > 0 {
+			slog.Warn("故障注入已开启：Lua 成功后按概率退出进程", "probability", svc.faultExitBeforeSend)
+		}
+	}
+	svc.writer = kafkax.NewAsyncWriter(brokers, keys.SeckillOrderTopic, svc.onSendComplete)
 	defer svc.writer.Close()
+	relayWriter := kafkax.NewSyncWriter(brokers, keys.SeckillOrderTopic)
+	defer relayWriter.Close()
 	dlt := kafkax.NewSyncWriter(brokers, keys.SeckillOrderDLTTopic)
 	defer dlt.Close()
 
@@ -93,6 +107,18 @@ func run() error {
 	go redislock.RunEvery(ctx, rdb, "lock:job:order-timeout", scan, scan, func(ctx context.Context) {
 		svc.closeTimeoutOrders(ctx, timeoutMinutes)
 	})
+
+	// outbox：每个副本更新指标；relay 抢锁，同一时刻只有一个副本重发 / 作废
+	relayEvery := config.Seconds("SECKILL_OUTBOX_RELAY_SECONDS", 5)
+	go redislock.RunEvery(ctx, rdb, "", relayEvery, relayEvery, svc.refreshOutboxMetrics)
+	go redislock.RunEvery(ctx, rdb, "lock:job:seckill-outbox", relayEvery, relayEvery, func(ctx context.Context) {
+		svc.relayOutbox(ctx, relayWriter)
+	})
+
+	// 库存对账：每个副本导出指标；SECKILL_RECONCILE_FIX=true 时抢锁修正（默认只告警）
+	rec := newReconciler(svc, brokers, config.Bool("SECKILL_RECONCILE_FIX", false))
+	reconcileEvery := config.Seconds("SECKILL_RECONCILE_SECONDS", 15)
+	go redislock.RunEvery(ctx, rdb, "", reconcileEvery, reconcileEvery, rec.round)
 
 	rt := web.NewRouter(auth)
 	svc.routes(rt)

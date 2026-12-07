@@ -123,6 +123,8 @@ func (c *orderConsumer) handle(ctx context.Context, msgs []kafka.Message) error 
 				ordersCreated.WithLabelValues("batch").Add(float64(len(created)))
 				ordersDuplicate.Add(float64(len(orders) - len(created)))
 				c.cacheStatus(ctx, created)
+				slog.InfoContext(ctx, "秒杀订单批量落库", "messages", len(msgs), "created", len(created),
+					"duplicate", len(orders)-len(created), "traceIds", kafkax.TraceIDs(ctx, msgs))
 				return nil
 			}
 			if !infra.IsUnavailable(err) {
@@ -192,6 +194,8 @@ func (c *orderConsumer) handleOne(ctx context.Context, m kafka.Message) error {
 	if err != nil {
 		return fmt.Errorf("%w: %w", errBadMessage, err)
 	}
+	// 逐条处理时的日志接在这条消息的生产者链路上（traceId 与下单请求相同）
+	ctx = kafkax.MessageContext(ctx, &m)
 	err = pgx.BeginFunc(ctx, c.svc.db, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `UPDATE tb_seckill_voucher SET stock = stock - 1 WHERE voucher_id = $1 AND stock > 0`, o.VoucherID)
 		if err != nil {
@@ -209,15 +213,16 @@ func (c *orderConsumer) handleOne(ctx context.Context, m kafka.Message) error {
 	case err == nil:
 		ordersCreated.WithLabelValues("single").Inc()
 		c.cacheStatus(ctx, []order{o})
+		slog.InfoContext(ctx, "秒杀订单逐条落库", "orderId", o.ID)
 		return nil
 	case errors.Is(err, errStockShort):
 		dbStockShort.Inc()
-		slog.Error("DB 库存不足，跳过下单（需对账）", "voucherId", o.VoucherID, "orderId", o.ID)
+		slog.ErrorContext(ctx, "DB 库存不足，跳过下单（需对账）", "voucherId", o.VoucherID, "orderId", o.ID)
 		return nil
 	case errors.As(err, &pgErr) && pgErr.Code == "23505":
 		// 主键冲突 = 重复投递，事务已回滚（库存扣减一并撤销）
 		ordersDuplicate.Inc()
-		slog.Info("订单已存在，跳过重复消费", "orderId", o.ID)
+		slog.InfoContext(ctx, "订单已存在，跳过重复消费", "orderId", o.ID)
 		return nil
 	default:
 		return err

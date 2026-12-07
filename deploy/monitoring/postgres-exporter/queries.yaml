@@ -40,3 +40,27 @@ pg_conn_limit:
     - max_connections:
         usage: "GAUGE"
         description: "max_connections 设置值"
+
+# WAL 归档（备份编排 docker-compose.backup.yml 开启 archive_mode 后才有意义）：
+# 归档失败或长时间没有归档 = 时间点恢复的 RPO 在变大
+pg_archiver:
+  query: |
+    SELECT
+      current_setting('archive_mode') = 'on' AS enabled,
+      archived_count, failed_count,
+      COALESCE(EXTRACT(EPOCH FROM (now() - last_archived_time)), -1) AS last_archived_age_seconds
+    FROM pg_stat_archiver
+  master: true
+  metrics:
+    - enabled:
+        usage: "GAUGE"
+        description: "archive_mode 是否开启（1 = 开启）"
+    - archived_count:
+        usage: "COUNTER"
+        description: "已成功归档的 WAL 段数"
+    - failed_count:
+        usage: "COUNTER"
+        description: "归档失败次数"
+    - last_archived_age_seconds:
+        usage: "GAUGE"
+        description: "距上次成功归档的秒数（-1 = 从未归档）"

@@ -68,7 +68,7 @@ cp deploy/bench.env.example deploy/bench.env
 # 编辑 deploy/bench.env：换成实际的内网 IP 和密码
 ```
 
-**PostgreSQL 机**（数据卷为空时首次启动自动导入 `hmdp.sql`）：
+**PostgreSQL 机**（表结构与演示数据由应用机的 `migrate` 任务在首次启动时创建）：
 
 ```bash
 docker compose --env-file deploy/bench.env -f deploy/docker-compose.yml up -d postgres

@@ -112,7 +112,7 @@ docker compose -f deploy/docker-compose.yml up -d app
 
 PostgreSQL 查询量用 pg_stat_statements：压测前 `SELECT pg_stat_statements_reset();`，压测后
 `SELECT sum(calls) FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = 'hmdp');`
-（扩展由 `deploy/db/hmdp.sql` 创建，容器需带 `shared_preload_libraries=pg_stat_statements`）。
+（扩展由基线迁移 `hmdp-go/migrations/00001_baseline.sql` 创建，容器需带 `shared_preload_libraries=pg_stat_statements`）。
 也可以看 `pg_stat_database` 的 `xact_commit` 压测前后差值（事务数，不是语句数）。
 
 实测（200 并发 / 30s）：

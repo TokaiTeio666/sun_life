@@ -18,19 +18,27 @@ services:
   kafka:
     profiles: ["not-on-app-host"]
 
+  # 迁移任务在应用机上执行，连 APP_PG_ADDR 指向的 PostgreSQL 机
+  migrate:
+    depends_on: !reset {}
+
   # 每个服务副本固定 CPU 上限，让「一个副本」成为固定的容量单位
   user-service:
-    depends_on: !reset {}
+    depends_on: !reset
+      migrate: { condition: service_completed_successfully }
     cpus: ${APP_CPUS:-2}
   shop-service:
-    depends_on: !reset {}
+    depends_on: !reset
+      migrate: { condition: service_completed_successfully }
     cpus: ${APP_CPUS:-2}
   blog-service:
     depends_on: !reset
+      migrate: { condition: service_completed_successfully }
       user-service: { condition: service_healthy }
     cpus: ${APP_CPUS:-2}
   seckill-service:
-    depends_on: !reset {}
+    depends_on: !reset
+      migrate: { condition: service_completed_successfully }
     cpus: ${APP_CPUS:-2}
 
   redis-exporter:

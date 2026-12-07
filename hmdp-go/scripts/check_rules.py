@@ -34,10 +34,7 @@ SERVICES = {"user-service": 9091, "shop-service": 9092, "blog-service": 9093, "s
 APP_METRIC = re.compile(r"\b((?:hmdp|http_server|go|process|jvm|hikaricp|tomcat|lettuce|cache)_[a-zA-Z0-9_]+)\b")
 
 # 已规划、尚未实现的指标：只警告不失败。实现后从这里删掉。
-PENDING = {
-    "hmdp_seckill_stock_gap": "S1-2 库存对账（plan/production-readiness-plan.md）",
-    "hmdp_seckill_stock": "S1-2 库存对账（plan/production-readiness-plan.md）",
-}
+PENDING = {}
 
 
 def referenced_metrics():

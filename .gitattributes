@@ -4,3 +4,4 @@ deploy/frontend/html/** linguist-vendored
 # 挂进 Linux 容器执行的脚本必须是 LF（Windows 下 core.autocrlf=true 也不能转成 CRLF）
 *.sh text eol=lf
 deploy/ha/** text eol=lf
+deploy/backup/** text eol=lf

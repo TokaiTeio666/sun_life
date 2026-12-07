@@ -62,7 +62,7 @@ flowchart LR
 
 | 配置 | 原因 |
 | --- | --- |
-| `appendonly yes` + `appendfsync everysec` | 主库被 `restart` 策略秒级拉起时用 AOF 恢复（最多丢 1 秒），不会用旧 RDB「复活」并把旧数据同步给从库 |
+| `appendonly yes` + `appendfsync everysec` | 主库被 `restart` 策略秒级拉起时用 AOF 恢复（最多丢 1 秒），不会用旧 RDB「复活」并把旧数据同步给从库。**注意**：在只有 RDB 的已有数据卷上第一次叠加本编排，Redis 会以空 AOF 启动、丢掉全部数据；先按 [backup-restore.md](backup-restore.md) 第 4 节在线开启 AOF |
 | `min-replicas-to-write 1`、`min-replicas-max-lag 10` | 至少 1 个从库 10 秒内确认过复制进度，主库才接受写。网络分区时被隔离的旧主会拒绝写入（客户端拿到 `NOREPLICAS`），缩小脑裂期间的写丢失 |
 | 哨兵 `down-after-milliseconds 5000` | 主库 5 秒无响应判为主观下线；quorum=2 个哨兵同意才客观下线并发起选举 |
 | 客户端 `MaxRetries 3` + 100ms–1s 退避 | 切换窗口内旧主拒绝写（`READONLY`）或连不上，自动重试，大多数请求无感 |
@@ -82,7 +82,7 @@ flowchart LR
 | 本地数据 | 对端状态 | 动作 |
 | --- | --- | --- |
 | 空 | 主库 | `pg_basebackup` 全量复制，作为从库启动 |
-| 空 | 不是主库 | `INITIAL_ROLE=primary` 的节点 initdb + 导入 `hmdp.sql`；另一个等它就绪后复制 |
+| 空 | 不是主库 | `INITIAL_ROLE=primary` 的节点 initdb（表结构由 `migrate` 任务创建）；另一个等它就绪后复制 |
 | 从库 | 任意 | 直接启动，继续跟随 |
 | 主库 | 主库，且对端 timeline 更高 | 本节点是被切换掉的旧主：丢弃本地数据，重新全量复制后作为从库加入 |
 | 主库 | 主库，timeline 不低于本地 | 疑似双主：**拒绝启动**，等人工决定保留哪边 |
@@ -125,7 +125,7 @@ Docker 内置 DNS 查不到该名字，会把查询转发给宿主机 DNS 直到
 | Feed 分发消费者 | `services/blog/feed.go` | 同上，原来切换期间发布的笔记会被跳过、粉丝收不到 |
 | 停机时不提交位点 | `consumer.go` | 原来处理被停机打断时仍会提交这一批的位点，未落库的订单丢失；现在重新消费，由主键幂等 |
 | HTTP 返回 503 | `pkg/web` | 存储不可用时返回 `503 + Retry-After: 1`，而不是 200 +「服务器异常」 |
-| 下单失败状态 | `seckill.go` | 消息最终没发出去回滚库存时，订单状态写 `-1`，前端轮询能拿到明确的失败，不会一直显示「排队中」 |
+| 下单失败状态 | `seckill.go` / `outbox.go` | 消息发送失败不再立即回滚：留在 outbox 由 relay 重发（切换期间的订单在恢复后补发）；超过 5 分钟仍发不出去才作废、回补库存，订单状态写 `-1`，前端轮询能拿到明确的失败（2026-12-07 起，见 [behavior-changes.md](behavior-changes.md) 8.1） |
 
 ## 五、演练实测（单机 docker compose，`deploy/ha/failover_drill.py`）
 
