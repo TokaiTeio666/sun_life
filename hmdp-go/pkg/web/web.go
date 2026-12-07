@@ -107,20 +107,12 @@ func writeError(w http.ResponseWriter, r *http.Request, err error) {
 		busy(w, "db_conn_timeout")
 	case infra.IsUnavailable(err):
 		// 存储主从切换中（连接断开、连到只读节点、Redis 尚未选出新主）：返回 503 + Retry-After，客户端稍后重试
-		slog.Warn("存储暂不可用", "method", r.Method, "path", r.URL.Path, "traceId", traceID(r), "err", err)
+		slog.WarnContext(r.Context(), "存储暂不可用", "method", r.Method, "path", r.URL.Path, "err", err)
 		busy(w, "storage_unavailable")
 	default:
-		slog.Error("请求处理失败", "method", r.Method, "path", r.URL.Path, "traceId", traceID(r), "err", err)
+		slog.ErrorContext(r.Context(), "请求处理失败", "method", r.Method, "path", r.URL.Path, "err", err)
 		WriteJSON(w, http.StatusOK, common.Fail("服务器异常"))
 	}
-}
-
-// traceID 当前请求的 trace id（未启用追踪时为空），写进错误日志，便于从日志跳到 Jaeger 里的整条链路。
-func traceID(r *http.Request) string {
-	if sc := trace.SpanContextFromContext(r.Context()); sc.HasTraceID() {
-		return sc.TraceID().String()
-	}
-	return ""
 }
 
 func busy(w http.ResponseWriter, reason string) {
@@ -147,7 +139,7 @@ func Recover(next http.Handler) http.Handler {
 				if err, ok := v.(error); ok && errors.Is(err, http.ErrAbortHandler) {
 					panic(v)
 				}
-				slog.Error("请求处理 panic", "method", r.Method, "path", r.URL.Path, "panic", v)
+				slog.ErrorContext(r.Context(), "请求处理 panic", "method", r.Method, "path", r.URL.Path, "panic", v)
 				WriteJSON(w, http.StatusOK, common.Fail("服务器异常"))
 			}
 		}()
@@ -200,7 +192,9 @@ func Metrics(app string, next http.Handler) http.Handler {
 		} else if _, path, ok := strings.Cut(uri, " "); ok {
 			uri = path
 		}
-		httpDuration.WithLabelValues(app, r.Method, uri, strconv.Itoa(rec.status)).Observe(time.Since(start).Seconds())
+		elapsed := time.Since(start)
+		httpDuration.WithLabelValues(app, r.Method, uri, strconv.Itoa(rec.status)).Observe(elapsed.Seconds())
+		logRequest(r.Context(), r.Method, uri, rec.status, elapsed)
 		// 路由匹配后才知道模板路径：span 名用 "GET /shop/{id}"，同一接口的链路聚合在一起
 		if span := trace.SpanFromContext(r.Context()); span.IsRecording() {
 			span.SetName(r.Method + " " + uri)

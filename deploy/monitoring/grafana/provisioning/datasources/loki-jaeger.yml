@@ -1,0 +1,37 @@
+# 日志（Loki，docker-compose.logging.yml）与链路（Jaeger，docker-compose.tracing.yml）。
+# 对应编排没启动时数据源查询会失败，不影响 Prometheus 面板。
+# 注意：provisioning 文件里的 $ 会被当作环境变量展开，Grafana 自己的变量要写成 $$。
+apiVersion: 1
+datasources:
+  - name: Loki
+    uid: loki
+    type: loki
+    access: proxy
+    url: http://loki:3100
+    jsonData:
+      maxLines: 5000
+      # 日志 → 链路：结构化元数据里的 traceId 渲染成跳转 Jaeger 的链接
+      derivedFields:
+        - name: traceId
+          matcherType: label
+          matcherRegex: traceId
+          url: "$${__value.raw}"
+          datasourceUid: jaeger
+          urlDisplayLabel: 在 Jaeger 中查看链路
+
+  - name: Jaeger
+    uid: jaeger
+    type: jaeger
+    access: proxy
+    url: http://jaeger:16686
+    jsonData:
+      # 链路 → 日志：span 上一键查看同一 traceId 的全部日志（前后各放宽 5 分钟，覆盖异步落库）
+      tracesToLogsV2:
+        datasourceUid: loki
+        spanStartTimeShift: "-5m"
+        spanEndTimeShift: "5m"
+        filterByTraceID: false
+        filterBySpanID: false
+        customQuery: true
+        # 按行过滤而不是只匹配 traceId 字段：秒杀异步落库的日志里 traceIds 是一批请求的列表，也要能找到
+        query: '{project=~".+"} |= "$${__trace.traceId}"'

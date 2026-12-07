@@ -1,5 +1,6 @@
 # sun_life 第一版告警规则（阶段 3-1）
-# 分级：P0 电话 / P1 IM / P2 工单（severity 标签）。每条告警的 runbook 见 docs/monitoring.md「告警与处理」。
+# 分级：P0 立即 / P1 当班 / P2 工作时间（severity 标签，路由见 monitoring/alertmanager/alertmanager.yml）。
+# P0 / P1 告警都带 runbook_url，处理手册在 docs/runbook/；SLO 燃烧率告警在 hmdp-slo.yml。
 # 阈值是第一版经验值，跑完容量基线（docs/capacity-baseline-report.md）后按实测拐点和 SLO 调整。
 
 groups:
@@ -30,6 +31,7 @@ groups:
         annotations:
           summary: "app 实例 {{ $labels.instance }} 无法抓取"
           description: "实例宕机或 9081 管理端口不可达，nginx 会自动摘除，但需确认剩余副本容量是否足够。"
+          runbook_url: "https://github.com/TokaiTeio666/sun_life/blob/master/docs/runbook/app.md#appinstancedown"
 
       - alert: HighErrorRate
         expr: hmdp:http_errors_ratio:rate5m > 0.005
@@ -37,6 +39,7 @@ groups:
         labels: {severity: P1}
         annotations:
           summary: "5xx 错误率 {{ $value | humanizePercentage }}（> 0.5%）"
+          runbook_url: "https://github.com/TokaiTeio666/sun_life/blob/master/docs/runbook/app.md#higherrorrate"
 
       - alert: HighP99Latency
         expr: hmdp:http_p99_seconds:rate5m{uri=~"/shop/\\{id\\}|/voucher-order/seckill/\\{id\\}|/user/login"} > 0.1
@@ -44,6 +47,7 @@ groups:
         labels: {severity: P1}
         annotations:
           summary: "核心接口 {{ $labels.uri }} P99 = {{ $value | humanizeDuration }}（SLO 100ms）"
+          runbook_url: "https://github.com/TokaiTeio666/sun_life/blob/master/docs/runbook/app.md#highp99latency"
 
       # 回源 DB 的并发闸（DB_GATE_PERMITS）接近打满：再涨就开始 503。permits=0 表示闸关闭，用 > 0 过滤
       - alert: DbGateSaturated
@@ -55,6 +59,7 @@ groups:
         annotations:
           summary: "{{ $labels.instance }} DB 并发闸使用率 {{ $value | humanizePercentage }}"
           description: "回源 DB 的请求在排队：DB 变慢，或缓存命中率下降。先看 PostgreSQL 慢查询与锁等待、缓存命中率。"
+          runbook_url: "https://github.com/TokaiTeio666/sun_life/blob/master/docs/runbook/app.md#dbgatesaturated--overloadshedding"
 
       # 过载保护在丢请求（返回 503）：reason=db_gate 并发闸拒绝，db_conn_timeout 等连接超时，
       # storage_unavailable 存储切换中（主从 / 哨兵切换窗口内属预期，持续超过 1 分钟才告警）
@@ -65,6 +70,7 @@ groups:
         annotations:
           summary: "{{ $labels.instance }} 正在因过载拒绝请求（{{ $labels.reason }}，{{ $value | humanize }}/s）"
           description: "回源 DB 的并发超过上限。先看 PostgreSQL 是否变慢、缓存是否大面积失效；确认是容量不足再扩副本或调 DB_GATE_PERMITS。"
+          runbook_url: "https://github.com/TokaiTeio666/sun_life/blob/master/docs/runbook/app.md#dbgatesaturated--overloadshedding"
 
       # goroutine 持续增长通常是泄漏（下游调用无超时、channel 无人接收）
       - alert: GoroutinesHigh
@@ -81,6 +87,24 @@ groups:
         labels: {severity: P2}
         annotations:
           summary: "{{ $labels.instance }} 常驻内存 {{ $value | humanize1024 }}B"
+
+      # blog → user-service 熔断（services/blog/userclient.go）：打开期间作者昵称头像返回降级数据
+      - alert: BlogUserCircuitOpen
+        expr: max(hmdp_circuit_state{target="user-service"}) == 2
+        for: 1m
+        labels: {severity: P1}
+        annotations:
+          summary: "blog → user-service 熔断已打开，笔记列表的作者信息为降级数据"
+          description: "user-service 故障或变慢（超时 300ms）。blog 接口仍可用，但昵称头像可能是占位。"
+          runbook_url: "https://github.com/TokaiTeio666/sun_life/blob/master/docs/runbook/blog-user-degraded.md"
+
+      - alert: BlogUserDegradeForced
+        expr: max(hmdp_degrade_forced{target="user-service"}) == 1
+        for: 5m
+        labels: {severity: P2}
+        annotations:
+          summary: "blog → user-service 强制降级开关已打开超过 5 分钟（config:degrade:blog-user），确认是否该关闭"
+          runbook_url: "https://github.com/TokaiTeio666/sun_life/blob/master/docs/runbook/blog-user-degraded.md"
 
   # ---------------- 秒杀链路（数据正确性） ----------------
   - name: hmdp-seckill
@@ -111,12 +135,14 @@ groups:
         annotations:
           summary: "秒杀消费 lag {{ $value }} 且仍在增长"
           description: "消费端写库跟不上：看 PostgreSQL 锁等待、批量聚合度（hmdp_seckill_stock_update_orders）。"
+          runbook_url: "https://github.com/TokaiTeio666/sun_life/blob/master/docs/runbook/seckill-consumer.md#seckillconsumerlaggrowing"
 
       - alert: SeckillDeadLetter
         expr: sum(increase(kafka_topic_partition_current_offset{topic="seckill.orders.DLT"}[5m])) > 0
         labels: {severity: P1}
         annotations:
           summary: "5 分钟内有 {{ $value }} 条秒杀订单进入死信"
+          runbook_url: "https://github.com/TokaiTeio666/sun_life/blob/master/docs/runbook/seckill-consumer.md#seckilldeadletter"
 
       # outbox：Lua 扣减成功但订单消息还没确认投递的条目（services/seckill/outbox.go）
       - alert: SeckillOutboxStuck
@@ -142,12 +168,14 @@ groups:
         labels: {severity: P2}
         annotations:
           summary: "库存对账持续失败，stock_gap 指标可能已失真"
+          runbook_url: "https://github.com/TokaiTeio666/sun_life/blob/master/docs/runbook/seckill-stock-gap.md"
 
       - alert: SeckillDbStockShort
         expr: sum(increase(hmdp_seckill_db_stock_short_total[5m])) > 0
         labels: {severity: P1}
         annotations:
           summary: "消费端出现 DB 库存不足，Redis 与 DB 库存不一致"
+          runbook_url: "https://github.com/TokaiTeio666/sun_life/blob/master/docs/runbook/seckill-stock-gap.md"
 
   # ---------------- 存储与中间件 ----------------
   - name: hmdp-storage
@@ -156,7 +184,9 @@ groups:
         expr: redis_up == 0
         for: 30s
         labels: {severity: P0}
-        annotations: {summary: "Redis 不可用"}
+        annotations:
+          summary: "Redis 不可用"
+          runbook_url: "https://github.com/TokaiTeio666/sun_life/blob/master/docs/runbook/storage.md#redisdown"
 
       - alert: RedisMemoryHigh
         expr: redis_memory_max_bytes > 0 and redis_memory_used_bytes / redis_memory_max_bytes > 0.7
@@ -169,7 +199,9 @@ groups:
         expr: rate(redis_cpu_user_seconds_total[1m]) + rate(redis_cpu_sys_seconds_total[1m]) > 0.7
         for: 5m
         labels: {severity: P1}
-        annotations: {summary: "Redis 主线程 CPU {{ $value | humanizePercentage }}"}
+        annotations:
+          summary: "Redis 主线程 CPU {{ $value | humanizePercentage }}"
+          runbook_url: "https://github.com/TokaiTeio666/sun_life/blob/master/docs/runbook/storage.md#rediscpuhigh"
 
       - alert: RedisBigKey
         expr: max by (key) (redis_key_size) > 1000000
@@ -181,7 +213,9 @@ groups:
         expr: pg_up == 0
         for: 30s
         labels: {severity: P0}
-        annotations: {summary: "PostgreSQL 不可用"}
+        annotations:
+          summary: "PostgreSQL 不可用"
+          runbook_url: "https://github.com/TokaiTeio666/sun_life/blob/master/docs/runbook/storage.md#postgresdown"
 
       - alert: PostgresConnectionsHigh
         expr: sum(pg_stat_database_numbackends) / max(pg_conn_limit_max_connections) > 0.8
@@ -190,6 +224,7 @@ groups:
         annotations:
           summary: "PostgreSQL 连接数达到 max_connections 的 {{ $value | humanizePercentage }}"
           description: "副本数 × DB_POOL_MAX 接近上限，扩副本前先调整。"
+          runbook_url: "https://github.com/TokaiTeio666/sun_life/blob/master/docs/runbook/storage.md#postgresconnectionshigh"
 
       - alert: PostgresLockWaits
         expr: pg_lock_waiting_sessions > 10

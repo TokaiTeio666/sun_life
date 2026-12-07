@@ -2,7 +2,10 @@
 # 与主编排叠加使用（路径相对于 deploy/ 目录）：
 #   docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.monitoring.yml up -d --build
 # 资源指标（容器 CPU / 内存，需 Linux 或 WSL2 后端）：追加 --profile resources
-# 访问：Grafana http://localhost:3000（admin / ${GRAFANA_ADMIN_PASSWORD}）；Prometheus http://localhost:9090
+# 访问：Grafana http://localhost:3000（admin / ${GRAFANA_ADMIN_PASSWORD}）；Prometheus http://localhost:9090；
+#       Alertmanager http://localhost:9093（静默、查看当前告警）
+# 告警通知：Prometheus → Alertmanager（按级别路由）→ im-webhook → 飞书 / 企业微信 / 钉钉机器人
+#   在 deploy/.env 里配置 IM_TYPE=feishu|wecom|dingtalk 与 IM_WEBHOOK_URL；不配置时只记录（GET :9097/messages）
 #
 # 抓取目标：
 #   4 个 Go 服务各副本  {user,shop,blog,seckill}-service:909{1..4}/actuator/prometheus（Docker DNS 自动发现所有副本）
@@ -26,6 +29,37 @@ services:
     volumes:
       - ./monitoring/prometheus:/etc/prometheus:ro
       - prometheus-data:/prometheus
+
+  alertmanager:
+    restart: unless-stopped
+    image: prom/alertmanager:v0.27.0
+    container_name: hmdp-alertmanager
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+      # 告警链接（如 Grafana / 静默页面）里显示的外部地址
+      - --web.external-url=http://localhost:${ALERTMANAGER_PORT:-9093}
+    ports:
+      - "${ALERTMANAGER_PORT:-9093}:9093"
+    volumes:
+      - ./monitoring/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager-data:/alertmanager
+
+  # Alertmanager webhook → IM 机器人格式转换（只依赖 Python 标准库）
+  im-webhook:
+    restart: unless-stopped
+    image: python:3.12-alpine
+    container_name: hmdp-im-webhook
+    command: ["python", "-u", "/app/im_webhook.py"]
+    environment:
+      IM_TYPE: "${IM_TYPE:-}"
+      IM_WEBHOOK_URL: "${IM_WEBHOOK_URL:-}"
+      IM_KEYWORD: "${IM_KEYWORD:-}"
+      TZ: Asia/Shanghai
+    ports:
+      - "${IM_WEBHOOK_PORT:-9097}:9095"
+    volumes:
+      - ./monitoring/alertmanager/im_webhook.py:/app/im_webhook.py:ro
 
   grafana:
     restart: unless-stopped
@@ -112,3 +146,5 @@ volumes:
     name: hmdp-prometheus-data
   grafana-data:
     name: hmdp-grafana-data
+  alertmanager-data:
+    name: hmdp-alertmanager-data

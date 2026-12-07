@@ -1,0 +1,65 @@
+# Alertmanager 路由（S2-2 告警闭环）
+#
+# 分级（与 rules 里的 severity 标签对应，处理时效见 docs/runbook/README.md）：
+#   P0  立即处理：IM 紧急群 @所有人，15 分钟重复一次直到恢复；10 分钟无人认领按值班表电话升级
+#   P1  当班处理：IM 告警群，1 小时重复
+#   P2  工作时间处理：只在工作日 9:00–19:00 发送，24 小时重复
+#
+# 接收器统一发到 im-webhook（deploy/monitoring/alertmanager/im_webhook.py）：
+# 它把告警格式化后转发给飞书 / 企业微信 / 钉钉机器人（IM_TYPE + IM_WEBHOOK_URL），没配置 IM 时只记录，供演练核对。
+
+global:
+  resolve_timeout: 5m
+
+route:
+  receiver: im
+  # 同一条规则按券分组：一张券的库存差异是一条通知，不同券分开
+  group_by: [alertname, voucher]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    - matchers: ['severity="P0"']
+      receiver: im-urgent
+      group_wait: 10s
+      group_interval: 1m
+      repeat_interval: 15m
+    - matchers: ['severity="P1"']
+      receiver: im
+      group_wait: 30s
+      repeat_interval: 1h
+    - matchers: ['severity="P2"']
+      receiver: im
+      repeat_interval: 24h
+      active_time_intervals: [workhours]
+
+# 根因告警触发时抑制它引起的派生告警，避免一次故障刷屏
+inhibit_rules:
+  - source_matchers: ['alertname="PostgresDown"']
+    target_matchers: ['alertname=~"PostgresConnectionsHigh|PostgresLockWaits|PostgresWalArchive.*|OverloadShedding|HighErrorRate|SloReadAvailability.*"']
+  - source_matchers: ['alertname="RedisDown"']
+    target_matchers: ['alertname=~"RedisCpuHigh|RedisMemoryHigh|OverloadShedding|HighErrorRate|SloReadAvailability.*|SeckillReconcileFailing"']
+  - source_matchers: ['alertname="AppInstanceDown"']
+    target_matchers: ['alertname=~"BlogUserCircuitOpen"']
+  # Kafka 不可写时 outbox 必然积压，库存差异由 outbox 解释，不再单独通知
+  - source_matchers: ['alertname="SeckillOutboxStuck"']
+    target_matchers: ['alertname=~"SeckillStockGapNotConverging|SloSeckillDeterminism.*"']
+
+receivers:
+  - name: im-urgent
+    webhook_configs:
+      - url: http://im-webhook:9095/alert?urgent=1
+        send_resolved: true
+  - name: im
+    webhook_configs:
+      - url: http://im-webhook:9095/alert
+        send_resolved: true
+
+time_intervals:
+  - name: workhours
+    time_intervals:
+      - weekdays: ["monday:friday"]
+        times:
+          - start_time: "09:00"
+            end_time: "19:00"
+        location: Asia/Shanghai

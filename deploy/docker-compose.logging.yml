@@ -1,0 +1,59 @@
+# ========== sun_life 日志聚合（S2-1：Loki + Promtail） ==========
+# 与主编排叠加使用，通常同时叠加监控（Grafana）与链路追踪（Jaeger）：
+#   docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.monitoring.yml \
+#     -f deploy/docker-compose.tracing.yml -f deploy/docker-compose.logging.yml up -d --build
+#
+# 查询：Grafana（http://localhost:3000）→ Explore → Loki，例如
+#   {service="seckill-service"} | level="ERROR"
+#   {project=~".+"} |= "<trace id>"            按 traceId 串起一次请求的全部日志（含异步落库的那一批）
+# 日志行里的 traceId 可一键跳到 Jaeger 链路；Jaeger 数据源里的 span 也可一键跳回对应日志（见 Grafana 数据源配置）。
+#
+# 开启本编排时各服务打开访问日志（ACCESS_LOG=true，每个请求一行）；压测做容量基线时不要叠加本文件，
+# 或设 ACCESS_LOG=false（只记慢请求与 5xx）。
+
+x-log-env: &log-env
+  ACCESS_LOG: "${ACCESS_LOG:-true}"
+
+services:
+  loki:
+    restart: unless-stopped
+    image: grafana/loki:3.2.1
+    container_name: hmdp-loki
+    command: ["-config.file=/etc/loki/loki.yml"]
+    ports:
+      - "${LOKI_PORT:-3100}:3100"
+    volumes:
+      - ./logging/loki.yml:/etc/loki/loki.yml:ro
+      - loki-data:/loki
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3100/ready | grep -q ready"]
+      interval: 10s
+      timeout: 3s
+      retries: 18
+
+  promtail:
+    restart: unless-stopped
+    image: grafana/promtail:3.2.1
+    container_name: hmdp-promtail
+    command: ["-config.file=/etc/promtail/promtail.yml"]
+    volumes:
+      - ./logging/promtail.yml:/etc/promtail/promtail.yml:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - promtail-data:/promtail
+    depends_on:
+      loki: { condition: service_healthy }
+
+  user-service:
+    environment: *log-env
+  shop-service:
+    environment: *log-env
+  blog-service:
+    environment: *log-env
+  seckill-service:
+    environment: *log-env
+
+volumes:
+  loki-data:
+    name: hmdp-loki-data
+  promtail-data:
+    name: hmdp-promtail-data

@@ -208,6 +208,25 @@ func MessageContext(ctx context.Context, msg *kafka.Message) context.Context {
 	return otel.GetTextMapPropagator().Extract(ctx, headerCarrier{msg})
 }
 
+// TraceIDs 一批消息各自的生产者 trace id（去重，未带追踪上下文的消息跳过）。
+// 批量消费的日志里带上它们：在日志平台按某个下单请求的 traceId 搜索，能找到处理这条消息的那一批。
+func TraceIDs(ctx context.Context, msgs []kafka.Message) []string {
+	seen := make(map[string]struct{}, len(msgs))
+	out := make([]string, 0, len(msgs))
+	for i := range msgs {
+		sc := trace.SpanContextFromContext(MessageContext(ctx, &msgs[i]))
+		if !sc.HasTraceID() {
+			continue
+		}
+		id := sc.TraceID().String()
+		if _, ok := seen[id]; !ok {
+			seen[id] = struct{}{}
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
 // StartConsume 单条消费：consumer span 作为生产者 span 的子 span，整条链路（HTTP → Kafka → 消费落库）在同一个 trace 里。
 func StartConsume(ctx context.Context, msg *kafka.Message, group string) (context.Context, trace.Span) {
 	return telemetry.Tracer().Start(MessageContext(ctx, msg), msg.Topic+" process",
