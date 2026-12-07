@@ -37,7 +37,8 @@ perf-logs/
 perf/*.jtl
 perf/report-*/
 
-# 历史 Java 版遗留的 JFR 采样
+# 历史 Java 版遗留的构建产物与 JFR 采样
+target/
 *.jfr
 
 deploy/cpolar.log
