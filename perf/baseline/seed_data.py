@@ -70,7 +70,7 @@ VOUCHER_LIMIT = 999998       # 999999 是 component-bench.sh 的压测券
 ORDER_SEED_FLAG = 0x80000000  # 造数订单 id 的序列号最高位置 1，与 RedisIdWorker 生成的 id 永不冲突
 ALL_STEPS = ["user", "user_info", "shop", "voucher", "blog", "follow", "order", "redis-geo", "redis-feed"]
 
-# 造数与基线依赖的二级索引（db/hmdp.sql）。手工建的库可能缺索引：
+# 造数与基线依赖的二级索引（deploy/db/hmdp.sql）。手工建的库可能缺索引：
 # 缺 idx_* 时读 SQL 会退化成全表扫描，缺 uk_user_follow 时关注步骤的 ON CONFLICT DO NOTHING 不会去重。
 # 只检查本次要跑的步骤对应的索引。
 REQUIRED_INDEXES = [

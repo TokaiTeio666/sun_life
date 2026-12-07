@@ -1,3 +1,5 @@
+> **历史记录**：本计划针对重构前的 Java（Spring Boot）单体，文中 `*.java`、`application.yaml`、`pom.xml` 等文件已随 Go 重构删除。
+
 > 状态：已执行（2026-11-19）。下文为批准时的原始计划，执行中的偏差见文末「执行记录」。
 > 行为变更明细见 [../docs/behavior-changes.md](../docs/behavior-changes.md)，扩容路线见 [../docs/scaling-roadmap.md](../docs/scaling-roadmap.md)。
 
