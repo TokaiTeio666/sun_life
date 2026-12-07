@@ -4,37 +4,73 @@
 #   docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.monitoring.yml up -d --build
 # 环境变量可放在 deploy/.env 中覆盖（端口映射、密码等）
 
+# ---------- Go 微服务公共配置（YAML 锚点） ----------
+x-go-env: &go-env
+  # 分机部署时用 APP_PG_ADDR / APP_REDIS_HOST / APP_REDIS_PORT / APP_KAFKA_BOOTSTRAP 指向其他机器
+  PG_DSN: "postgres://postgres:${POSTGRES_PASSWORD:-123456}@${APP_PG_ADDR:-postgres:5432}/hmdp?sslmode=disable"
+  REDIS_ADDR: "${APP_REDIS_HOST:-redis}:${APP_REDIS_PORT:-6379}"
+  KAFKA_BROKERS: "${APP_KAFKA_BOOTSTRAP:-kafka:9092}"
+  # 每个服务副本的 DB 连接上限：4 个服务 × 副本数 × 该值需小于 PostgreSQL max_connections
+  DB_POOL_MAX: "${DB_POOL_MAX:-20}"
+  # 登录态本地短缓存秒数；0 = 关闭
+  LOGIN_LOCAL_CACHE_SECONDS: "${LOGIN_LOCAL_CACHE_SECONDS:-15}"
+  TZ: Asia/Shanghai
+
+x-go-health: &go-health
+  interval: 10s
+  timeout: 3s
+  retries: 12
+
+x-go-service: &go-service
+  restart: unless-stopped
+  depends_on:
+    postgres: { condition: service_healthy }
+    redis: { condition: service_healthy }
+    kafka: { condition: service_healthy }
+
 services:
-  # ---------- MySQL 8（首次启动自动导入 hmdp.sql 并建库） ----------
-  mysql:
+  # ---------- PostgreSQL 16（首次启动自动导入 hmdp.sql 并建表） ----------
+  postgres:
     restart: unless-stopped
-    image: mysql:8.0
-    container_name: hmdp-mysql
+    image: postgres:16.4
+    container_name: hmdp-postgres
     environment:
-      MYSQL_ROOT_PASSWORD: "${MYSQL_ROOT_PASSWORD:-123456}"
-      MYSQL_DATABASE: hmdp
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-123456}"
+      POSTGRES_DB: hmdp
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C.UTF-8"
       TZ: Asia/Shanghai
     command:
-      - --character-set-server=utf8mb4
-      - --collation-server=utf8mb4_unicode_ci
-      # 课程 hmdp.sql 使用 DEFAULT '0000-00-00 00:00:00'，需关闭严格模式才能导入
-      - --sql-mode=NO_ENGINE_SUBSTITUTION
-      # 慢查询日志（容量基线与瓶颈定位用）：超过 200ms 记录，mysqld_exporter 读取 Slow_queries 计数
-      - --slow-query-log=ON
-      - --slow-query-log-file=/var/lib/mysql/slow.log
-      - --long-query-time=0.2
-      # 容量参数：默认值就是 MySQL 自身的默认值；压测 / 生产按机器规格调大（见 deploy/bench.env.example）
-      - --max-connections=${MYSQL_MAX_CONNECTIONS:-151}
-      - --innodb-buffer-pool-size=${MYSQL_BUFFER_POOL:-128M}
-      - --innodb-redo-log-capacity=${MYSQL_REDO_LOG:-100M}
+      - postgres
+      - -c
+      - timezone=Asia/Shanghai
+      - -c
+      - log_timezone=Asia/Shanghai
+      # 慢查询日志（容量基线与瓶颈定位用）：超过 200ms 的语句写入日志
+      - -c
+      - log_min_duration_statement=200
+      # 语句级统计：postgres-exporter 的 stat_statements 采集器读取（hmdp.sql 里 CREATE EXTENSION）
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      - -c
+      - pg_stat_statements.track=all
+      # 容量参数：压测 / 生产按机器规格调大（见 deploy/bench.env.example）
+      - -c
+      - max_connections=${PG_MAX_CONNECTIONS:-100}
+      - -c
+      - shared_buffers=${PG_SHARED_BUFFERS:-128MB}
+      - -c
+      - effective_cache_size=${PG_EFFECTIVE_CACHE_SIZE:-4GB}
+      - -c
+      - max_wal_size=${PG_MAX_WAL_SIZE:-1GB}
     ports:
-      - "${MYSQL_PORT:-3307}:3306"
+      - "${PG_PORT:-5433}:5432"
     volumes:
-      - mysql-data:/var/lib/mysql
-      # 首次启动自动建表导数据（幂等：表存在则跳过）
-      - ../src/main/resources/db/hmdp.sql:/docker-entrypoint-initdb.d/hmdp.sql:ro
+      - postgres-data:/var/lib/postgresql/data
+      # 首次启动自动建表导数据（仅数据目录为空时执行）
+      - ./db/hmdp.sql:/docker-entrypoint-initdb.d/hmdp.sql:ro
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-p${MYSQL_ROOT_PASSWORD:-123456}"]
+      # 走 TCP：initdb 导入 hmdp.sql 期间的临时实例只监听 unix socket，导入完成前不会误报就绪
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d hmdp"]
       interval: 10s
       timeout: 5s
       retries: 12
@@ -87,72 +123,104 @@ services:
       timeout: 5s
       retries: 12
 
-  # ---------- 应用（Spring Boot + Kafka 异步秒杀） ----------
-  # 无状态、可水平扩展：docker compose -f deploy/docker-compose.yml up -d --scale app=3
-  # 不设 container_name、不直接映射宿主端口（多副本会冲突），统一由 gateway(nginx) 负载均衡对外暴露 8081
-  app:
-    restart: unless-stopped
+  # ---------- 应用：4 个 Go 微服务（hmdp-go/） ----------
+  # 无状态、可各自水平扩展，例如只扩秒杀：docker compose -f deploy/docker-compose.yml up -d --scale seckill-service=3
+  # 不设 container_name、不映射宿主端口，统一由 gateway(nginx) 按路径前缀路由并负载均衡
+  #   user-service    :8091  /user/**                      登录、用户信息、签到
+  #   shop-service    :8092  /shop/**、/shop-type/**        商铺详情（多级缓存 + 布隆）、附近商铺、类型
+  #   blog-service    :8093  /blog/**、/follow/**、/upload/** 笔记、点赞、关注、Feed、图片上传
+  #   seckill-service :8094  /voucher/**、/voucher-order/**  优惠券、秒杀下单、订单
+  # 管理端口 909x（/actuator/prometheus、/actuator/health）只在容器网络内供 Prometheus 抓取
+  user-service:
+    <<: *go-service
     build:
-      context: ..
-      dockerfile: deploy/Dockerfile
-    expose:
-      - "8081"
-      # 管理端口（/actuator/prometheus）：只在容器网络内供 Prometheus 抓取，网关不代理
-      - "9081"
+      context: ../hmdp-go
+      args: { SERVICE: user, GOPROXY: "${GOPROXY:-https://goproxy.cn,direct}" }
+    expose: ["8091", "9091"]
     environment:
-      # 覆盖 application.yaml 中 127.0.0.1 的配置，默认连同一编排里的容器；
-      # 分机部署时用 APP_MYSQL_ADDR / APP_REDIS_HOST / APP_REDIS_PORT / APP_KAFKA_BOOTSTRAP 指向其他机器
-      SPRING_DATASOURCE_URL: "jdbc:mysql://${APP_MYSQL_ADDR:-mysql:3306}/hmdp?useSSL=false&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&characterEncoding=utf8&rewriteBatchedStatements=true"
-      SPRING_DATASOURCE_USERNAME: "root"
-      SPRING_DATASOURCE_PASSWORD: "${MYSQL_ROOT_PASSWORD:-123456}"
-      SPRING_DATA_REDIS_HOST: "${APP_REDIS_HOST:-redis}"
-      SPRING_DATA_REDIS_PORT: "${APP_REDIS_PORT:-6379}"
-      SPRING_KAFKA_BOOTSTRAP_SERVERS: "${APP_KAFKA_BOOTSTRAP:-kafka:9092}"
-      # 压测开关：false 时商铺详情直查 MySQL（用于缓存 A/B 对比）
+      <<: *go-env
+      HTTP_ADDR: ":8091"
+      MGMT_ADDR: ":9091"
+    healthcheck:
+      <<: *go-health
+      test: ["CMD", "wget", "-qO-", "http://localhost:9091/actuator/health"]
+
+  shop-service:
+    <<: *go-service
+    build:
+      context: ../hmdp-go
+      args: { SERVICE: shop, GOPROXY: "${GOPROXY:-https://goproxy.cn,direct}" }
+    expose: ["8092", "9092"]
+    environment:
+      <<: *go-env
+      HTTP_ADDR: ":8092"
+      MGMT_ADDR: ":9092"
+      # 压测开关：false 时商铺详情直查 PostgreSQL（用于缓存 A/B 对比）
       HMDP_CACHE_ENABLED: "${HMDP_CACHE_ENABLED:-true}"
-      # 商铺布隆过滤器的设计容量（店铺数上限）；改动后启动时自动换新位图并重新预热
+      # 布隆过滤器设计容量；改动后启动时自动换新位图并重新预热（位图与 Java 版兼容）
       BLOOM_EXPECTED_INSERTIONS: "${BLOOM_EXPECTED_INSERTIONS:-1000000}"
-      # 图片写共享卷，任意副本上传、nginx 直接对外提供
-      HMDP_UPLOAD_DIR: "/data/upload"
-      # 每个副本的 DB 连接池上限；副本数 × 该值需小于 MySQL max_connections
-      DB_POOL_MAX: "${DB_POOL_MAX:-30}"
-      # 过载保护：等 DB 连接的超时（毫秒）；回源 DB 并发闸许可数（-1 = 连接池 × 2，0 = 关闭）
-      DB_CONN_TIMEOUT_MS: "${DB_CONN_TIMEOUT_MS:-800}"
+      # 过载保护：回源 DB 并发闸许可数（-1 = 连接池 × 2，0 = 关闭）
       DB_GATE_PERMITS: "${DB_GATE_PERMITS:--1}"
+      LOCAL_CACHE_ENABLED: "${LOCAL_CACHE_ENABLED:-true}"
+    healthcheck:
+      <<: *go-health
+      test: ["CMD", "wget", "-qO-", "http://localhost:9092/actuator/health"]
+
+  blog-service:
+    <<: *go-service
+    build:
+      context: ../hmdp-go
+      args: { SERVICE: blog, GOPROXY: "${GOPROXY:-https://goproxy.cn,direct}" }
+    expose: ["8093", "9093"]
+    # 上传卷可能是 Java 版以 root 创建的，沿用 root 写入
+    user: "0"
+    environment:
+      <<: *go-env
+      HTTP_ADDR: ":8093"
+      MGMT_ADDR: ":9093"
+      USER_SERVICE_URL: "http://user-service:8091"
+      HMDP_UPLOAD_DIR: "/data/upload"
       # 关注 Feed：false 回到发帖时同步推送；粉丝数超过阈值的作者不推送、改为读取时拉取
       FEED_ASYNC_PUSH: "${FEED_ASYNC_PUSH:-true}"
       FEED_BIGV_THRESHOLD: "${FEED_BIGV_THRESHOLD:-5000}"
-      # 登录态本地短缓存秒数；0 = 关闭（每个带 token 的请求一次 HGETALL）
-      LOGIN_LOCAL_CACHE_SECONDS: "${LOGIN_LOCAL_CACHE_SECONDS:-15}"
-      # 多级缓存的本地一级（店铺详情 / 商铺类型 / 热门笔记）；false = 只用 Redis
+      FEED_BIGV_LOCAL_CACHE_SECONDS: "${FEED_BIGV_LOCAL_CACHE_SECONDS:-5}"
+      # 点赞数异步回写；false = 每次点赞更新一次 tb_blog
+      LIKE_ASYNC_FLUSH: "${LIKE_ASYNC_FLUSH:-true}"
+      BLOG_LIST_CONTENT: "${BLOG_LIST_CONTENT:-false}"
+      BLOG_SUMMARY_CACHE_SECONDS: "${BLOG_SUMMARY_CACHE_SECONDS:-60}"
       LOCAL_CACHE_ENABLED: "${LOCAL_CACHE_ENABLED:-true}"
+    volumes:
+      - upload-data:/data/upload/blogs
+    healthcheck:
+      <<: *go-health
+      test: ["CMD", "wget", "-qO-", "http://localhost:9093/actuator/health"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      kafka: { condition: service_healthy }
+      user-service: { condition: service_healthy }
+
+  seckill-service:
+    <<: *go-service
+    build:
+      context: ../hmdp-go
+      args: { SERVICE: seckill, GOPROXY: "${GOPROXY:-https://goproxy.cn,direct}" }
+    expose: ["8094", "9094"]
+    environment:
+      <<: *go-env
+      HTTP_ADDR: ":8094"
+      MGMT_ADDR: ":9094"
       # 秒杀售罄本地标记；false = 售罄后每个请求仍执行 Lua
       SECKILL_SOLDOUT_FLAG: "${SECKILL_SOLDOUT_FLAG:-true}"
       # 订单号生成：local = 本地发号；redis = 每个订单号一次 Redis INCR
       ORDER_ID_MODE: "${ORDER_ID_MODE:-local}"
-      # 点赞数异步回写；false = 每次点赞更新一次 tb_blog
-      LIKE_ASYNC_FLUSH: "${LIKE_ASYNC_FLUSH:-true}"
-      # 默认是 4G 内存机器的保守值；压测 / 生产用 APP_JAVA_OPTS 调大堆
-      JAVA_OPTS: "${APP_JAVA_OPTS:--Xms256m -Xmx512m -Dfile.encoding=UTF-8}"
-      TZ: Asia/Shanghai
-    volumes:
-      - upload-data:/data/upload/blogs
     healthcheck:
-      test: ["CMD", "bash", "-c", "echo > /dev/tcp/localhost/8081"]
-      interval: 10s
-      timeout: 5s
-      retries: 12
-    depends_on:
-      mysql:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-      kafka:
-        condition: service_healthy
+      <<: *go-health
+      test: ["CMD", "wget", "-qO-", "http://localhost:9094/actuator/health"]
 
   # ---------- 前端 + 网关（静态页、/api 反向代理、后端负载均衡与限流） ----------
   # 8080：前端页面（/api 前缀转发到后端）；8081：后端 API 直连入口（压测/Postman 用，同样负载均衡）
-  # 扩缩容 app 后需执行：docker compose -f deploy/docker-compose.yml restart frontend（重新解析副本 IP）
+  # 扩缩容任一服务后需执行：docker compose -f deploy/docker-compose.yml restart frontend（重新解析副本 IP）
   frontend:
     restart: unless-stopped
     build:
@@ -164,12 +232,14 @@ services:
     volumes:
       - upload-data:/usr/share/nginx/upload/imgs/blogs:ro
     depends_on:
-      app:
-        condition: service_healthy
+      user-service: { condition: service_healthy }
+      shop-service: { condition: service_healthy }
+      blog-service: { condition: service_healthy }
+      seckill-service: { condition: service_healthy }
 
 volumes:
-  mysql-data:
-    name: hmdp-mysql8-data
+  postgres-data:
+    name: hmdp-pg16-data
   redis-data:
     name: hmdp-redis-data
   kafka-data:

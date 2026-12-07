@@ -5,7 +5,10 @@
 > 扩展效率（第 3 步）在同机上没有意义，未测；分机基线有条件时按 [bench-deploy.md](bench-deploy.md) 补。
 > 对应 [phase3-architecture-plan.md](../plan/phase3-architecture-plan.md) 3-1.4；测法与工具见 [../perf/baseline/README.md](../perf/baseline/README.md)。
 >
-> **第 9 节是当晚的追加压测**：定位并修复了 Redis 连接池风暴，**9.4 节才是当前代码的拐点**；
+> **注意**：本报告全部数据在 **Java（Spring Boot）+ MySQL 8** 上测得，之后后端已用 Go 重写、数据库已迁移到 PostgreSQL 16（见 [behavior-changes.md](behavior-changes.md)）。
+> 数据库相关的数字（组件单测、热点行扣库存、MySQL CPU / 行锁）需要在 PG 上重新测量；文中的 `migration_v2.sql`、`mysql:3306`、sysbench 等均为当时的工具与环境。
+>
+> **第 9 节是当晚的追加压测**：定位并修复了 Redis 连接池风暴，**9.4 节才是当时代码的拐点**；
 > 第 2–3 节保留修复前的数据用于对照。稳定性/故障演练见 [stability-drills.md](stability-drills.md)。
 
 ## 1. 环境与口径

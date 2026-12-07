@@ -53,6 +53,7 @@
 | 发笔记推送 | 粉丝收件箱无限增长 | 每个收件箱只保留最近 1000 条 |
 | `PUT /follow/or/not/{id}` | 每次 DB COUNT | 查 Redis `follows:{userId}`；集合不存在时回源 DB 并重建 |
 | 重复关注同一用户 | 插入重复行 | 唯一索引拦截，接口仍返回成功（幂等） |
+| 关注 / 取关时 `follows:{userId}` 不在 Redis（2026-11-24 修复） | 直接 `SADD` / `SREM`，建出一个只含本次对象的残缺集合，之后 `isFollow`、共同关注、Feed 查大 V 都按残缺集合判断 | Lua 原子地「存在才改」；不存在时从 DB 整体重建。共同关注求交集前也先补齐两边的集合 |
 
 ### 1.5 商铺详情 `GET /shop/{id}`
 
@@ -235,7 +236,7 @@ DB 订单 2000 行、DB 与 Redis 库存都是 98000；期间 `INCR` 0 次（`OR
   窗口只有一次 `DEL` 的时间；点赞数不是账，接受这个误差。
 - **可见性延迟**：`tb_blog.liked` 最多滞后一个回写周期（默认 5s，`hmdp.like.flush-interval-ms`）。
   依赖该列的「热门笔记」排序和笔记详情里的点赞数最多 5s 后更新；点赞状态本身（`isLike`）仍由位图实时判断，不受影响。
-- 取消点赞多于点赞时，`liked` 最低减到 0（SQL 为 `GREATEST(CAST(liked AS SIGNED) + ?, 0)`），无符号列不会下溢报错。
+- 取消点赞多于点赞时，`liked` 最低减到 0（SQL 为 `GREATEST(COALESCE(liked, 0) + ?, 0)`，迁移 PG 前是 `CAST(liked AS SIGNED)`），不会违反 `liked >= 0` 约束。
 - 点赞又取消（净 0）时，增量字段由 Lua 的 `HDEL` 删除，不会产生一次空写库。
 - 多副本：`LikeCountFlusher` 用 Redisson 锁 `lock:job:like-flush` 保证同一时刻只有一个副本回写。
 - 指标：`hmdp_like_flushed_rows_total`（每轮回写更新的行数）、`hmdp_like_flush_failures_total`（失败的轮数）。
@@ -252,6 +253,48 @@ DB 订单 2000 行、DB 与 Redis 库存都是 98000；期间 `INCR` 0 次（`OR
 | `LIKE_ASYNC_FLUSH=false` | 点赞后 DB 立即 +1，`blog:like:delta` 不存在；取消后 DB 立即回退 |
 
 未验证：写库中途失败的重试路径、提交后删除前进程被杀（均为代码审查）；多副本锁竞争为单实例实测。
+
+### 1.14 热门笔记与关注 Feed 读路径瘦身（2026-11-24，阶段 3-1 基线后的优化）
+
+起因：本机基线混合场景 200 并发时，`/blog/hot` P99 251 ms、`/blog/of/follow` P99 335 ms，是唯一的应用侧拖尾
+（见 [capacity-baseline-report.md](capacity-baseline-report.md) 3.2）。
+
+| | 之前 | 之后 |
+| --- | --- | --- |
+| 列表正文 | 热门笔记、关注 Feed 返回完整 `content` | 默认不返回（`content` 为 `null`），前端列表页本来就不显示；详情 `GET /blog/{id}` 不变 |
+| Feed 取笔记 | 每次请求 `tb_blog` 一次 `IN … ORDER BY FIELD` + `tb_user` 一次 `IN` | 摘要缓存：本地 Caffeine（10s）→ Redis `MGET cache:blog:summary:{id}`（60s ±10%）→ 只查缺的几篇；排序在 Java 里做 |
+| Feed 查大 V | 每次请求 `EXISTS follows:{uid}` + `SINTER`；关注集合为空的用户每次还查一次 `tb_follow` | 「我关注的大 V」在副本内缓存 5s；关注 / 取关时广播删除 |
+| 列表复制 | 热门笔记每次请求用 Hutool `BeanUtil.copyProperties` 反射复制 10 个对象 | 手写字段拷贝 |
+
+每次请求的访问次数（缓存命中时）：
+
+| 接口 | 之前 | 之后 |
+| --- | --- | --- |
+| `GET /blog/of/follow` | MySQL 2 次 + Redis 3 次往返 | MySQL 0 次 + Redis 2 次往返（取 ID、判断点赞）；本地摘要未命中时 +1 次 `MGET` |
+| `GET /blog/hot` | Redis 1 次（判断点赞） | 不变，只是响应变小、不再反射复制 |
+
+- 开关：`BLOG_LIST_CONTENT=true` 列表恢复返回正文；`BLOG_SUMMARY_CACHE_SECONDS=0` 关闭摘要缓存（Feed 每次查库）；
+  `FEED_BIGV_LOCAL_CACHE_SECONDS=0` 关闭大 V 本地缓存。
+- **点赞数可见性**：Feed 里的 `liked` 最多滞后 摘要 Redis TTL + 本地 TTL（默认约 70s）+ 点赞回写周期（5s），
+  与热门笔记缓存（60s + 本地 10s）同一量级；`isLike` 仍按位图实时判断。点了赞的人在前端本地 +1，不受影响。
+- 作者昵称 / 头像跟着摘要缓存，目前没有修改用户资料的接口，所以不存在不一致；以后加了需要同时删 `cache:blog:summary:*`。
+- 关注 / 取关：本副本立即生效，其他副本靠 Pub/Sub 广播（`feed-bigv|{userId}`），广播丢失时最多 5s。
+  作者刚越过大 V 阈值时，这条及之后的笔记最多晚 5s 出现在粉丝的 Feed 里。
+- 不存在的笔记 id 不缓存（Feed 引用的都是已发布笔记，正常不会出现）。
+- 大 V 本地缓存不用 `Cache.get(key, loader)`：loader 在 `ConcurrentHashMap.compute` 的锁里执行，访问 Redis 会钉住虚拟线程。
+
+本机验证（2026-11-24，Docker Desktop，单副本，基线造数）：
+
+| 场景 | 结果 |
+| --- | --- |
+| 热门笔记 | 10 条，响应里没有 `content` 字段；`isLike` 正确 |
+| Feed 冷读 / 再读 | 两次结果、`minTime` / `offset` 一致；冷读后生成 5 个 `cache:blog:summary:*`，TTL ≈ 60s，内容与 DB（昵称、点赞数、时间）一致 |
+| 关注大 V 后立即读 | 大 V 发件箱的 3 条立即出现在 Feed 里；取关后立即消失（同一副本） |
+| 点赞状态隔离 | 测试用户点赞后 Feed / 热门里 `isLike = true`，另一个用户读同一篇仍是 `false`；取消后恢复 |
+| `BLOG_LIST_CONTENT=true` + `BLOG_SUMMARY_CACHE_SECONDS=0` + `FEED_BIGV_LOCAL_CACHE_SECONDS=0` | 列表恢复返回正文；Feed 不再写摘要缓存，结果顺序不变 |
+
+未验证：多副本之间的广播删除（与 1.10 同一套 Pub/Sub，未单独测）；尚未压测，性能收益待重跑混合场景拐点。
+切换 `BLOG_LIST_CONTENT` 后，已缓存的热门笔记分页最多还按旧格式返回 60s。
 
 ## 2. Redis key 变化
 
@@ -276,6 +319,7 @@ DB 订单 2000 行、DB 与 Redis 库存都是 98000；期间 `INCR` 0 次（`OR
 | `blog:like:delta` | hash | 待回写的点赞数增量：field = 笔记 id，value = 尚未写回 `tb_blog.liked` 的增量（见 1.13） |
 | `blog:like:delta:flushing` | hash | 正在回写的那一批增量；写库成功后删除，失败则保留到下一轮重试 |
 | `lock:job:like-flush` | Redisson 锁 | 点赞数回写任务集群互斥 |
+| `cache:blog:summary:{blogId}` | string(JSON)，TTL ~60s | Feed 用的笔记摘要（笔记 + 作者昵称头像，不含 `isLike`），见 1.14 |
 
 ## 3. 配置变化（`application.yaml`）
 
@@ -284,18 +328,24 @@ DB 订单 2000 行、DB 与 Redis 库存都是 98000；期间 `INCR` 0 次（`OR
 | `spring.datasource.url` | `serverTimezone=UTC` | `serverTimezone=Asia/Shanghai&rewriteBatchedStatements=true` |
 | `spring.datasource.hikari.maximum-pool-size` | 默认 10 | `${DB_POOL_MAX:30}`，`minimum-idle: 10`，`connection-timeout: 3000`（之后改为 `${DB_CONN_TIMEOUT_MS:800}`，见 1.6） |
 | `hmdp.db-gate.permits` | 无 | `${DB_GATE_PERMITS:-1}`（负数 = 连接池 × 2，0 = 关闭） |
-| `spring.data.redis.lettuce.pool.max-active` | 10 | 50（`max-wait: 2000ms`，`timeout: 2000ms`） |
+| `spring.data.redis.lettuce.pool.max-active` | 10 | 50（`max-wait: 2000ms`，`timeout: 2000ms`）；`max-idle` 20 → 50（2026-11-24）：小于 max-active 时归还的连接被关闭再新建，i5 本机 50 并发热门笔记每秒新建约 1100 个连接，改后 200 并发 QPS 2.2k → 9.9k、P99 1.36s → 67ms |
 | `server.tomcat.*` | 默认 | `threads.max: 200`，`accept-count: 500`，`max-connections: 8192` |
 | `spring.servlet.multipart` | 默认 | `max-file-size: 5MB`，`max-request-size: 10MB` |
 | `spring.kafka.consumer.properties.max.poll.interval.ms` | 默认 | 300000 |
 | `hmdp.kafka.seckill-partitions` | 无（硬编码 3） | 12 |
 | `hmdp.upload.dir` | 无 | `${HMDP_UPLOAD_DIR:./upload}` |
 | `hmdp.like.async-flush` / `hmdp.like.flush-interval-ms` | 无 | `${LIKE_ASYNC_FLUSH:true}` / 5000ms；false 回到每次点赞同步写库（见 1.13） |
+| `hmdp.blog.list-content` | 无 | `${BLOG_LIST_CONTENT:false}`；列表不返回正文（见 1.14） |
+| `hmdp.blog.summary-cache.*` | 无 | `redis-ttl-seconds: ${BLOG_SUMMARY_CACHE_SECONDS:60}`（<= 0 关闭）、`local-ttl-seconds: 10`、`local-max-size: 50000` |
+| `hmdp.feed.bigv-local-cache-*` | 无 | `seconds: ${FEED_BIGV_LOCAL_CACHE_SECONDS:5}`（0 关闭）、`max-size: 200000` |
 | `logging.level.com.hmdp` | debug | info；`application-dev.yaml` 中为 debug（`--spring.profiles.active=dev`） |
 
 ## 4. 数据库变化
 
-### 4.1 新增索引（`db/migration_v2.sql`，`hmdp.sql` 同步）
+### 4.1 新增索引（MySQL 时期由 `db/migration_v2.sql` 补齐，已删除；PG 版 `hmdp.sql` 已包含）
+
+> MySQL 时期的记录。迁移到 PostgreSQL 后 `migration_v2.sql` 已删除，这些索引都在 PG 版 `hmdp.sql` 里，
+> 其中 `idx_status_ctime` 换成了部分索引 `idx_voucher_order_unpaid_ctime`，见第 7 节。
 
 | 表 | 索引 | 服务的查询 |
 | --- | --- | --- |
@@ -307,12 +357,6 @@ DB 订单 2000 行、DB 与 Redis 库存都是 98000；期间 `INCR` 0 次（`OR
 | `tb_follow` | `idx_follow_user(follow_user_id)` | 发笔记查粉丝 |
 | `tb_blog_comments` | `idx_blog_id(blog_id)` | 按笔记查评论 |
 | `tb_voucher` | `idx_shop_id(shop_id)` | 按店铺查券 |
-
-已有数据卷的环境执行一次（可重复执行）：
-
-```bash
-docker exec -i hmdp-mysql mysql -uroot -p123456 hmdp < src/main/resources/db/migration_v2.sql
-```
 
 > `uk_user_follow` 创建前需保证 `tb_follow` 中没有重复的 `(user_id, follow_user_id)`，否则建索引失败。
 
@@ -336,10 +380,10 @@ docker exec -i hmdp-mysql mysql -uroot -p123456 hmdp < src/main/resources/db/mig
 | Kafka 秒杀主题 | 3 分区 | 启动时自动扩到 12 分区（只能增不能减） |
 | nginx | 单上游、无长连接复用 | `upstream` + `keepalive 64`、`proxy_next_upstream`、gzip、静态资源 7 天缓存、`X-Real-IP` 透传 |
 | 客户端 / 网关 keep-alive | nginx 1.18 默认每连接 100 个请求（1.19 起才是 1000），Tomcat 默认也是 100 | 都调到 `100000`：本机基线 20k QPS 时曾 30s 堆出 8874 个 TIME_WAIT、200 并发 1.33% `BindException`，调大后消失 |
-| Redis 连接池 | `max-active: 50`、`max-idle: 20`、`min-idle: 5` | `max-idle: 50`、`min-idle: 10`。commons-pool2 在空闲数达到 `max-idle` 时**归还即销毁**，高并发下变成借出→销毁→重建；JFR 实测 564 条新建连接/s、`GenericObjectPool.create()` 锁等待平均 25ms。修复后 `/blog/hot` 5.8k→11.8k QPS、P99 159ms→18ms，见容量基线报告第 9 节 |
-| 旧数据卷升级 | 只有 `hmdp.sql` 初始化时的结构 | 早期数据卷需手动执行 `src/main/resources/db/migration_v2.sql` 补索引；`seed_data.py` 现在会预检，缺失时直接报错 |
+| Redis 连接池（Java 版） | `max-active: 50`、`max-idle: 20`、`min-idle: 5` | `max-idle: 50`、`min-idle: 10`。commons-pool2 在空闲数达到 `max-idle` 时**归还即销毁**，高并发下变成借出→销毁→重建；JFR 实测 564 条新建连接/s、`GenericObjectPool.create()` 锁等待平均 25ms。修复后 `/blog/hot` 5.8k→11.8k QPS、P99 159ms→18ms，见容量基线报告第 9 节。Go 版 go-redis 不限制空闲连接数，无此问题 |
+| 旧数据卷升级 | 只有 `hmdp.sql` 初始化时的结构 | （MySQL 时期）早期数据卷需手动执行 `migration_v2.sql` 补索引。迁移到 PG 后该脚本已删除，新数据卷首次启动即包含全部索引；`seed_data.py` 仍会预检索引 |
 
-**容量注意**：每个副本最多 30 个 DB 连接，`副本数 × DB_POOL_MAX` 需小于 MySQL `max_connections`（默认 151）。
+**容量注意**：每个副本最多 30 个 DB 连接，`副本数 × DB_POOL_MAX` 需小于 PostgreSQL `max_connections`（默认 100，原 MySQL 为 151），见第 7.5 节。
 
 ## 6. 本地验证记录（2026-11-19，Docker Desktop，3 个 app 副本）
 
@@ -360,3 +404,76 @@ docker exec -i hmdp-mysql mysql -uroot -p123456 hmdp < src/main/resources/db/mig
 
 未完成：JMeter 性能对比压测（本机无 JMeter，Python 脚本的 QPS 受客户端限制，不可与 `perf/README.md` 原数据比较）；
 `mvn test`（现有测试依赖本机默认端口的 MySQL/Redis）。
+
+---
+
+## 7. 数据库迁移：MySQL 8 → PostgreSQL 16（2026-11-26）
+
+表名、列名和接口都不变，下面是迁移后外部能观察到的差异。迁移动机：更严格的 SQL 与类型约束、部分索引 / 表达式索引等更丰富的索引类型，为后续演进留空间。
+
+### 7.1 实体与查询
+
+| 项 | 之前（MySQL） | 之后（PostgreSQL） |
+| --- | --- | --- |
+| `BlogComments.status`、`UserInfo.gender`、`UserInfo.level` | `tinyint(1)`，被驱动映射成 `Boolean`（实际取值 0–9，会被截成 true/false） | `smallint`，实体字段改为 `Integer`，JSON 里是数字 |
+| 按名称搜索商铺 `/shop/of/name` | `LIKE`，`utf8mb4_general_ci` 不区分大小写 | `ILIKE`，仍不区分大小写（PG 的 `LIKE` 区分大小写）；其他字符串比较现在区分大小写 |
+| 点赞 Top5 `/blog/likes/{id}`、附近商铺 `/shop/of/type` | SQL 里 `ORDER BY FIELD(id, ...)` 保持顺序 | `listByIds` 查出后在内存里按 id 列表排序，结果顺序不变；已被删除的 id 直接跳过 |
+| 热门笔记分页 | `LIMIT offset, n` | `LIMIT n OFFSET offset` |
+| 分页插件 | `DbType.MYSQL` | `DbType.POSTGRE_SQL` |
+| JDBC | `rewriteBatchedStatements=true` | `reWriteBatchedInserts=true`，`saveBatch` 仍合并成多值 INSERT |
+| 点赞数回写（`LikeCountFlusher`） | `GREATEST(CAST(liked AS SIGNED) + ?, 0)` | `GREATEST(COALESCE(liked, 0) + ?, 0)`（PG 没有 `SIGNED` 类型）；迁移初期这里漏改，回写会整批报错，已修复并验证 |
+| 超时关单查询 | `.eq("status", 1)` | `.apply("status = 1")` 字面量，保证能用上部分索引（见 7.4） |
+| `tb_blog.liked` | 允许 NULL | `NOT NULL DEFAULT 0`：PG 的 `ORDER BY liked DESC` 把 NULL 排最前（MySQL 排最后），禁止 NULL 消除这个差异 |
+| JVM 时区 | URL 里 `serverTimezone=Asia/Shanghai` 固定 | `main` 里 `TimeZone.setDefault(Asia/Shanghai)`：pgjdbc 用 JVM 时区作会话时区，库里的默认时间与触发器随之固定为东八区，不再依赖宿主机 / 容器 TZ（已在 `TZ=UTC` 容器里验证） |
+| 商铺名搜索关键字 | `%`、`_` 被当通配符 | 先转义 `\ % _` 再 `ILIKE`，按字面匹配 |
+| 取消点赞（`hmdp.like.async-flush=false` 时） | `liked = liked - 1` | `liked = GREATEST(liked - 1, 0)`，DB 计数落后于 Redis 时不违反 `liked >= 0` |
+| 热门笔记排序 | `ORDER BY liked DESC` | 追加 `id DESC`，点赞数相同时翻页顺序稳定，不再重复 / 漏数据 |
+
+### 7.2 约束：非法值直接报错
+
+MySQL 的 `UNSIGNED` 改为 `CHECK`，并给枚举列补了取值约束，写入非法值时 INSERT / UPDATE 报错（`DataIntegrityViolationException`）：
+
+| 表 | 约束 |
+| --- | --- |
+| `tb_seckill_voucher` | `stock >= 0`；`begin_time` / `end_time` 必填（去掉了 `'0000-00-00 00:00:00'` 默认值） |
+| `tb_voucher` | `pay_value >= 0`；`type IN (0, 1)`；`status IN (1, 2, 3)` |
+| `tb_voucher_order` | `pay_type IN (1, 2, 3)`；`status BETWEEN 1 AND 6` |
+| `tb_blog` | `liked >= 0`；`comments >= 0` |
+| `tb_blog_comments` | `liked >= 0`；`status IN (0, 1, 2)` |
+| `tb_shop` | `avg_price`、`sold`、`comments >= 0`；`score BETWEEN 0 AND 50` |
+| `tb_shop_type` | `sort >= 0` |
+| `tb_sign` | `month BETWEEN 1 AND 12`；`is_backup IN (0, 1)` |
+| `tb_user_info` | `fans`、`followee`、`credits >= 0`；`gender IN (0, 1)`；`level BETWEEN 0 AND 9` |
+
+自增主键改为 `bigint GENERATED BY DEFAULT AS IDENTITY`；`hmdp.sql` 导入固定 id 的初始数据后用 `setval` 把序列推到最大 id 之后。
+唯一索引 `uniqe_key_phone` 改名为 `uk_user_phone`。
+
+### 7.3 `update_time` 自动更新
+
+MySQL 的 `ON UPDATE CURRENT_TIMESTAMP` 由触发器 `set_update_time()` 实现：UPDATE 语句**没有显式修改** `update_time` 时写入当前时间，
+显式写了就保留写入的值，与 MySQL 行为一致。时间列是不带时区的 `timestamp`，数据库时区固定为 `Asia/Shanghai`，与应用的 `LocalDateTime` 对齐。
+小差异：MySQL 只在行内容真的变化时刷新，触发器对「值没变的 UPDATE」也会刷新。
+
+### 7.4 索引与热点行
+
+- **部分索引**：超时关单扫描 `WHERE status = 1 AND create_time < ? ORDER BY create_time LIMIT n` 改用
+  `idx_voucher_order_unpaid_ctime ON tb_voucher_order (create_time) WHERE status = 1`，只索引未支付订单，订单表再大索引也只有待关单的那一小部分。
+- **`status = 1` 必须写成字面量**：`closeTimeoutOrders` 用 `.apply("status = 1")` 而不是 `.eq("status", 1)`。
+  绑定参数 `status = ?` 在 pgjdbc 切到服务端预编译（同一语句执行 5 次后）后，PG 可能选通用计划，无法证明参数等于 1，就用不上部分索引。
+  以后给其他部分索引写查询时同样要注意。
+- **HOT 更新**：`tb_seckill_voucher` 设 `fillfactor = 70`。PG 的 UPDATE 是写一个新版本行（MVCC），页内留了空间、且没有改到索引列时，
+  新版本留在同一页（HOT），不用改索引，死元组由页内清理回收，适合 `stock = stock - n` 这种热点行高频更新。
+  例外：`tb_blog.liked` 上有 `idx_liked`，点赞数回写每次都改索引列，不能走 HOT，会产生索引膨胀，靠 autovacuum 回收；
+  点赞数异步批量回写（1.13）正好减少了这类更新的次数。
+
+### 7.5 部署与运维
+
+| 项 | 之前 | 之后 |
+| --- | --- | --- |
+| 数据库服务 | `mysql`（mysql:8.0），容器 `hmdp-mysql`，宿主端口 3307 | `postgres`（postgres:16.4），容器 `hmdp-postgres`，宿主端口 5433（`PG_PORT`） |
+| 数据卷 | `hmdp-mysql8-data` | `hmdp-pg16-data`。**旧 MySQL 数据不迁移**：初始数据由 `hmdp.sql` 导入，压测数据用 `perf/baseline/seed_data.py` 重新生成；旧卷不再使用，确认不需要后可手动删除 |
+| 环境变量 | `MYSQL_ROOT_PASSWORD`、`MYSQL_PORT`、`APP_MYSQL_ADDR`、`MYSQL_MAX_CONNECTIONS`、`MYSQL_BUFFER_POOL`、`MYSQL_REDO_LOG` | `POSTGRES_PASSWORD`、`PG_PORT`、`APP_PG_ADDR`、`PG_MAX_CONNECTIONS`、`PG_SHARED_BUFFERS`、`PG_EFFECTIVE_CACHE_SIZE`、`PG_MAX_WAL_SIZE` |
+| 慢查询 | 慢查询日志 `slow.log` + `Slow_queries` 计数 | 超过 200ms 的语句写容器日志（`docker logs hmdp-postgres`）；Top SQL 来自 `pg_stat_statements`；没有慢查询次数指标，所以去掉了慢查询告警 |
+| 监控 | mysqld_exporter（:9104） | postgres-exporter（:9187），开启 `stat_statements` 采集器，自定义查询在 `deploy/monitoring/postgres-exporter/queries.yaml`；告警改为 PostgresDown / PostgresConnectionsHigh / PostgresLockWaits / PostgresDeadlocks / PostgresExporterDown，见 [monitoring.md](monitoring.md) |
+| 连接数上限 | `max_connections` 默认 151 | 默认 100。PG 每个连接一个后端进程，`副本数 × DB_POOL_MAX` 要明显小于它；横向扩副本时考虑在前面加 PgBouncer（transaction 模式） |
+| 压测工具 | sysbench + `sql-bench.lua` | pgbench（随 `postgres:16.4` 镜像提供），见 `perf/baseline/README.md`；MySQL 时期的压测数字需要在 PG 上重测 |

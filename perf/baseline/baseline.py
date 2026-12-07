@@ -9,10 +9,10 @@
 混合场景（第 4 步）= 用 perf/mixed-bench.jmx 跑 knee / scale。
 
 示例：
-  # 单实例拐点（先 docker compose ... up -d --scale app=1）
+  # 单实例拐点（每个服务 1 个副本，compose 默认即是）
   python perf/baseline/baseline.py knee --jmx perf/shop-detail-bench.jmx --threads 50,100,200,400,800
 
-  # 扩展效率：脚本自动 --scale app=N 并重启网关
+  # 扩展效率：脚本自动把 --services 里的每个服务 --scale 到 N 并重启网关
   python perf/baseline/baseline.py scale --jmx perf/mixed-bench.jmx --threads 800 --replicas 1,2,4,8 \
       --token-file token.txt --compose-files deploy/docker-compose.yml,deploy/docker-compose.monitoring.yml
 
@@ -100,18 +100,20 @@ def compose(args, *extra) -> list[str]:
 
 
 def scale_app(args, n: int):
-    print(f"  -> 调整 app 副本数为 {n}", flush=True)
-    subprocess.run(compose(args, "up", "-d", "--no-build", "--no-recreate", "--scale", f"app={n}"), check=True, cwd=ROOT)
+    services = [s.strip() for s in args.services.split(",") if s.strip()]
+    print(f"  -> 调整 {', '.join(services)} 的副本数为 {n}", flush=True)
+    scale_flags = [x for s in services for x in ("--scale", f"{s}={n}")]
+    subprocess.run(compose(args, "up", "-d", "--no-build", "--no-recreate", *scale_flags), check=True, cwd=ROOT)
     deadline = time.time() + args.ready_timeout
     while time.time() < deadline:
-        out = subprocess.run(compose(args, "ps", "app", "--format", "{{.Health}}"),
+        out = subprocess.run(compose(args, "ps", *services, "--format", "{{.Health}}"),
                              capture_output=True, text=True, cwd=ROOT).stdout.split()
-        if len(out) == n and all(h == "healthy" for h in out):
+        if len(out) == n * len(services) and all(h == "healthy" for h in out):
             break
         time.sleep(3)
     else:
-        raise SystemExit(f"等待 {n} 个 app 副本 healthy 超时")
-    # nginx 只在启动时解析 app 的副本 IP，扩缩容后必须重启网关
+        raise SystemExit(f"等待 {', '.join(services)} 各 {n} 个副本 healthy 超时")
+    # nginx 只在启动时解析各服务的副本 IP，扩缩容后必须重启网关
     subprocess.run(compose(args, "restart", "frontend"), check=True, cwd=ROOT)
     time.sleep(5)
 
@@ -200,7 +202,7 @@ def scale_report(rows: list[dict], args) -> str:
     if first_bad:
         lines += [
             f"**{first_bad['replicas']} 副本时效率降到 {first_bad['efficiency']:.2f}**。对照同一时间段的 Grafana：",
-            "Redis 主线程 CPU 接近 100%、MySQL 行锁等待 / 连接数、Kafka lag、Hikari pending，",
+            "Redis 主线程 CPU 接近 100%、PostgreSQL 锁等待会话 / 连接数、Kafka lag、Hikari pending，",
             "先饱和的那个组件就是 3-2 的第一优先级。",
         ]
     else:
@@ -245,7 +247,7 @@ def cmd_scale(args):
     rows = []
     for n in [int(x) for x in args.replicas.split(",")]:
         if args.manual_scale:
-            input(f"  -> 请把被测环境调整为 {n} 个 app 副本并重启网关，完成后回车 ...")
+            input(f"  -> 请把被测环境的 {args.services} 各调整为 {n} 个副本并重启网关，完成后回车 ...")
         else:
             scale_app(args, n)
         run_hook(args.before_each)
@@ -316,6 +318,8 @@ def main():
     s.add_argument("--warmup", type=int, default=15, help="每轮正式压测前的预热秒数")
     s.add_argument("--compose-files", default="deploy/docker-compose.yml,deploy/docker-compose.monitoring.yml")
     s.add_argument("--ready-timeout", type=int, default=300)
+    s.add_argument("--services", default="user-service,shop-service,blog-service,seckill-service",
+                   help="要扩缩容的服务（逗号分隔）；只压某个接口时可只扩对应服务，如 shop-service")
     s.add_argument("--manual-scale", action="store_true", help="不自动扩缩容，每轮前提示手动调整")
     s.set_defaults(func=cmd_scale)
 

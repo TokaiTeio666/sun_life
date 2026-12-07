@@ -1,6 +1,8 @@
 # sun_life（黑马点评 · 秒杀模块 Kafka 改造版）
 
-> 基于黑马程序员《Spring Boot 实战》课程项目 **hm-dianping** 二次开发。核心改造：秒杀链路从 **Redis Stream 异步下单**升级为 **Kafka 异步下单**（`acks=all` + 幂等生产者 + 手动提交 offset + 重试/DLT）；技术栈升级到 **Java 21（虚拟线程）/ Spring Boot 3 / MySQL 8 / Redis 7 / Kafka 3.7**；补齐**布隆过滤器、TTL 抖动、点赞 BitMap、UV HyperLogLog** 等缓存与统计能力。本项目用于学习与简历展示，**非独立自研项目**，改造与新增部分为本人独立完成。
+> 基于黑马程序员《Spring Boot 实战》课程项目 **hm-dianping** 二次开发。核心改造：秒杀链路从 **Redis Stream 异步下单**升级为 **Kafka 异步下单**（`acks=all` + 幂等生产者 + 手动提交 offset + 重试/DLT）；技术栈升级到 **Java 21（虚拟线程）/ Spring Boot 3 / PostgreSQL 16 / Redis 7 / Kafka 3.7**；补齐**布隆过滤器、TTL 抖动、点赞 BitMap、UV HyperLogLog** 等缓存与统计能力。本项目用于学习与简历展示，**非独立自研项目**，改造与新增部分为本人独立完成。
+
+> **2026-12 · Go 微服务重构**：后端已用 Go 重写并按热点拆成 4 个微服务（user / shop / blog / seckill），nginx 按路径前缀做 API 网关，接口、Redis key、Kafka 消息、表结构与原版一致。`deploy/docker-compose.yml` 现在启动的是 Go 版本；架构、运行方式与差异见 **[hmdp-go/README.md](hmdp-go/README.md)**。下文描述的设计在 Go 版中原样保留；原 Spring Boot 源码（`src/`）已删除，可在 git 历史中查看。
 
 ---
 
@@ -21,7 +23,7 @@
 | 分类 | 技术 | 用途 |
 | --- | --- | --- |
 | 基础框架 | Spring Boot 3.3.5 / Java 21 | 应用骨架；Tomcat 请求线程使用虚拟线程（`VIRTUAL_THREADS=false` 可关闭） |
-| 持久层 | MyBatis-Plus 3.5.7 / MySQL 8 | ORM 与数据存储 |
+| 持久层 | MyBatis-Plus 3.5.7 / PostgreSQL 16 | ORM 与数据存储（2026-11 由 MySQL 8 迁移，见 [docs/behavior-changes.md](docs/behavior-changes.md)） |
 | 缓存 | Redis 7（StringRedisTemplate） | 缓存、布隆过滤器、BitMap、HyperLogLog、GEO、ZSet Feed 流 |
 | 分布式锁 | Redisson 3.32.0 | 可重入锁、防重复下单、联锁（测试） |
 | **消息队列** | **Kafka 3.7（spring-kafka 3.2.4）** | **秒杀异步下单、手动提交 offset、重试 + 死信 Topic** |
@@ -48,7 +50,7 @@ flowchart TB
 
     subgraph 基础设施
         REDIS[(Redis<br/>缓存/锁/库存/Feed流/ID)]
-        DB[(MySQL<br/>业务数据)]
+        DB[(PostgreSQL<br/>业务数据)]
         MQ[(Kafka<br/>seckill.orders)]
         DLT[(Kafka<br/>seckill.orders.DLT)]
     end
@@ -92,7 +94,7 @@ sequenceDiagram
     participant K as Kafka(seckill.orders)
     participant C as SeckillOrderConsumer
     participant D as Kafka(seckill.orders.DLT)
-    participant DB as MySQL
+    participant DB as PostgreSQL
 
     U->>API: POST /voucher-order/seckill/{id}
     API->>SVC: seckillVoucher(voucherId)
@@ -123,7 +125,7 @@ sequenceDiagram
 | 重复投递（At Least Once） | 手动提交 offset + 订单 id 幂等判断 + 数据库主键 |
 | 消费并发与顺序 | 3 分区 × `concurrency=3`；userId 作消息 key，同一用户固定分区 |
 | 订单超时未支付 | Kafka 没有延迟消息，`@Scheduled` 每分钟扫描未支付订单，条件更新 `WHERE status=1` 关单并回补 DB + Redis 库存 |
-| 削峰填谷 | 接口只做 Lua + 异步 send；消费端按 MySQL 能力消费，12 万独立用户压测中 6.4 万积压约 7 分钟追平 |
+| 削峰填谷 | 接口只做 Lua + 异步 send；消费端按数据库写入能力消费，12 万独立用户压测中 6.4 万积压约 7 分钟追平 |
 
 > 已知边界：Lua 扣减成功、Kafka send 之前进程崩溃，仍会出现「扣了库存但没有订单」。
 > 彻底解决需要 outbox / 本地消息表；当前实现用发送回调补偿覆盖 Kafka 侧失败，属于课程项目的取舍。
@@ -138,7 +140,7 @@ sequenceDiagram
 | **一致性** | 先更新 DB 再删缓存，配合过期兜底 | `ShopServiceImpl#update` |
 
 布隆过滤器在应用启动时批量预热已有商铺 id（一次 pipeline 写入），新增商铺在 DB 命中后按需补写；
-不存在的 id 直接返回，不查 Redis、不打 MySQL（可用 `/shop/999999` 验证）。
+不存在的 id 直接返回，不查 Redis、不打数据库（可用 `/shop/999999` 验证）。
 
 ### 4.3 点赞 BitMap 与 UV HyperLogLog
 
@@ -169,6 +171,8 @@ sequenceDiagram
 ---
 
 ## 五、性能压测（JMeter，真实数据）
+
+> 注：本章数据均在 **MySQL 8** 上测得（2026-11 迁移到 PostgreSQL 16 之前），数据库相关的数字需要在 PG 上重新实测。
 
 ### 5.1 压测口径
 
@@ -215,7 +219,9 @@ sequenceDiagram
 
 ### 5.5 容量基线（阶段 3-1，本机受控基线）
 
-> 2026-11-24 实测（含当晚的 Redis 连接池修复，下表为**当前代码**），数据量 10 万用户 / 1 万店铺 /
+> 以下数字为 Java（Spring Boot）+ MySQL 8 时期的结果，Go 重写与迁移到 PostgreSQL 16 后需重新测量。
+
+> 2026-11-24 实测（含当晚的 Redis 连接池修复，下表为**当时的 Java 代码**），数据量 10 万用户 / 1 万店铺 /
 > 100 万订单 / 5 万笔记 / 30 万关注（149 MB）。**压测机 = 被测机**：服务跑在 WSL2（16 vCPU / 20 GB），
 > JMeter 在 Windows 宿主，共享同一颗 CPU，数字只能当这台机器的下限；分机扩展效率未测。
 > 口径、逐级数据、JFR 定位和瓶颈归因见 [docs/capacity-baseline-report.md](docs/capacity-baseline-report.md)
@@ -238,13 +244,14 @@ sequenceDiagram
 | 混合场景（店铺 70 / 笔记 15 / Feed 10 / 秒杀 5） | 100 / 16,460；200 并发 16,651 但 QPS 不再增长 | 9.9k–11.5k | **Hikari pending 21**；提到 60 后 pending 消失，但 QPS 只多约 3%、400 并发 P99 不变 |
 | 秒杀 `/voucher-order/seckill/21` | 200 / 14,999 | 9.0k–10.5k | 800 并发时 nginx 上游临时端口耗尽（`EADDRNOTAVAIL`） |
 
-- 当晚追加压测最大的发现：Redis 连接池 `max-idle: 20` 小于 `max-active: 50`，commons-pool2 **归还即销毁**，
+- 当晚追加压测最大的发现（Java 版）：Redis 连接池 `max-idle: 20` 小于 `max-active: 50`，commons-pool2 **归还即销毁**，
   实测 564 条新建连接/s、`GenericObjectPool.create()` 平均等锁 25 ms；调到 50/10 后
-  `/blog/hot` 5.8k → 11.9k QPS（P99 159 → 18 ms），混合 200 并发 P99 188 → 40 ms；
+  `/blog/hot` 5.8k → 11.9k QPS（P99 159 → 18 ms），混合 200 并发 P99 188 → 40 ms。
+  Go 版的 go-redis 不限制空闲连接数（`MaxIdleConns` 默认 0），没有这个问题；
 - 修复后 Redis / MySQL 的 CPU 都不是瓶颈：`DB_POOL_MAX=60` 的 A/B 只多约 3% QPS、400 并发 P99 仍 103 ms，
   下一层在应用侧分配/序列化；秒杀 800 并发卡在网关端口；
-- 顺带修掉另外两个问题：旧数据卷缺 `migration_v2.sql` 索引（热门笔记 799 → 148,932 次/s）、
-  nginx 1.18 + Tomcat 默认每条连接只处理 100 个请求（1.33% `BindException`）；
+- 顺带修掉另外两个问题：旧数据卷缺 `migration_v2.sql` 索引（MySQL 时期的补索引脚本，已随迁移删除；热门笔记 799 → 148,932 次/s）、
+  nginx 1.18 + Tomcat 默认每条连接只处理 100 个请求（20k QPS 下端口耗尽，出现 1.33% `BindException`）；
 - 秒杀的硬上限仍是单券热点行写（批量聚合后约 2k 单/s）；
 - 故障演练（杀副本 / Redis 重启 / Kafka 停机 / 过载）见 [docs/stability-drills.md](docs/stability-drills.md)。
 
@@ -272,7 +279,7 @@ sequenceDiagram
 前置：Docker Engine 20.10+ 与 compose 插件（Linux/WSL2），或 Docker Desktop（Windows/macOS），Maven 3.6+。
 
 ```bash
-# 一键启动（自动完成：编译 jar → 构建镜像 → 启动 MySQL/Redis/Kafka/应用）
+# 一键启动（自动完成：编译 jar → 构建镜像 → 启动 PostgreSQL/Redis/Kafka/应用）
 # Windows
 deploy\start.bat
 # Linux / macOS
@@ -289,24 +296,28 @@ deploy\stop.bat   # 或 sh deploy/stop.sh
 
 | 服务 | 镜像 | 说明 |
 | --- | --- | --- |
-| `mysql` | mysql:8.0 | 首次启动自动导入 `hmdp.sql` 建库建表（关闭严格模式兼容课程 SQL），数据卷 `hmdp-mysql8-data` |
+| `postgres` | postgres:16.4 | 首次启动（数据卷为空时）自动导入 `hmdp.sql` 建表与初始数据，开启 `pg_stat_statements`，数据卷 `hmdp-pg16-data` |
 | `redis` | redis:7.2 | 缓存/布隆过滤器/位图/HLL/锁/库存 |
 | `kafka` | apache/kafka:3.7.0 | KRaft 单节点，秒杀异步消息 / 重试 / DLT |
-| `app` | 本地构建（eclipse-temurin:21-jre） | Spring Boot 3 应用，无状态，可 `--scale app=N` 多副本 |
-| `frontend` | nginx:1.18-alpine | 前端静态页 + 网关：`/api`（8080）与 8081 入口均负载均衡到所有 `app` 副本，秒杀接口限流 |
+| `user-service` / `shop-service` / `blog-service` / `seckill-service` | 本地构建（`hmdp-go/Dockerfile`，alpine） | 4 个 Go 微服务，无状态，可各自 `--scale <服务>=N` 多副本 |
+| `frontend` | nginx:1.18-alpine | 前端静态页 + 网关：`/api`（8080）与 8081 入口按路径前缀路由到对应服务并在其副本间负载均衡，秒杀接口限流 |
 
 > 访问方式：
 > - **前端页面（推荐）**：浏览器打开 `http://localhost:8080`（nginx 托管，登录/秒杀均在页面操作）
 > - 后端 API（调试）：`http://localhost:8081`，根路径会被登录拦截器返回 401，属正常行为
 >
-> 端口映射默认避开本机冲突（MySQL 3307、Redis 6380、Kafka 9092），
+> 端口映射默认避开本机冲突（PostgreSQL 5433、Redis 6380、Kafka 9092），
 > 可在 `deploy/.env` 中修改；应用宿主端口默认 8081（`APP_PORT`）、前端端口默认 8080（`WEB_PORT`）。
-> 秒杀库存由应用启动时自动预热（见 4.1 可靠性设计 / `SeckillStockInitializer`），无需手动初始化。
-> 扩容到多副本：`docker compose -f deploy/docker-compose.yml up -d --scale app=3`，之后 `restart frontend` 让 nginx 重新解析副本。
-> 已有数据卷的环境需补索引：`docker exec -i hmdp-mysql mysql -uroot -p123456 hmdp < src/main/resources/db/migration_v2.sql`。
+> 秒杀库存由 seckill-service 启动时自动预热，无需手动初始化。
+> 扩容到多副本：`docker compose -f deploy/docker-compose.yml up -d --scale seckill-service=3`（按服务各自扩容），之后 `restart frontend` 让 nginx 重新解析副本。
+> 旧的 MySQL 数据卷 `hmdp-mysql8-data` 不会迁移；PG 数据卷首次启动即包含全部索引，压测数据用 `perf/baseline/seed_data.py` 重新生成。
 > 扩容路线与各阶段优化说明见 [docs/scaling-roadmap.md](docs/scaling-roadmap.md)。
+> 原理性知识笔记（连接池、拐点与安全容量等）见 [docs/knowledge/](docs/knowledge/README.md)。
 > 监控（Prometheus + Grafana + exporter，Grafana `localhost:3000`）：主编排后追加 `-f deploy/docker-compose.monitoring.yml`，
 > 说明见 [docs/monitoring.md](docs/monitoring.md)。
+> **存储层高可用**（Redis 1 主 2 从 + 3 哨兵、PostgreSQL 主从自动切换、Kafka 3 broker）：追加 `-f deploy/docker-compose.ha.yml`；
+> **链路追踪**（OpenTelemetry → Jaeger `localhost:16686`）：追加 `-f deploy/docker-compose.tracing.yml`。
+> 故障演练 `python deploy/ha/failover_drill.py`，原理与实测见 [docs/high-availability.md](docs/high-availability.md)。
 >
 > **实测记录**（Docker Desktop 4.91 + WSL2 后端）：
 > 一键启动后 5 个服务全部健康；前端 `localhost:8080` 页面可访问，经 `/api` 代理登录 → 秒杀下单 → Kafka
@@ -317,19 +328,22 @@ deploy\stop.bat   # 或 sh deploy/stop.sh
 
 | 组件 | 要求 |
 | --- | --- |
-| JDK | 17 |
-| Maven | 3.6+ |
-| MySQL | 8.0+，导入 `src/main/resources/db/hmdp.sql` |
-| Redis | 7.x，默认 `127.0.0.1:6379` |
-| Kafka | 3.7.x，默认 `127.0.0.1:9092` |
+| Go | 1.23+（见 [hmdp-go/README.md](hmdp-go/README.md) 的本机运行方式） |
+| PostgreSQL | 16，库名 `hmdp`，导入 `deploy/db/hmdp.sql`；服务默认连 `127.0.0.1:5433`（`PG_DSN`） |
+| Redis | 7.x，默认 `127.0.0.1:6380`（`REDIS_ADDR`） |
+| Kafka | 3.7.x，默认 `127.0.0.1:9092`（`KAFKA_BROKERS`） |
 
 ```bash
-# 1. 启动 MySQL / Redis / Kafka（Kafka 可直接用 perf/docker-compose-kafka.yml）
+# 1. 启动 PostgreSQL / Redis / Kafka（Kafka 可直接用 perf/docker-compose-kafka.yml）
 docker compose -f perf/docker-compose-kafka.yml up -d
 
-# 2. 编译运行（启动时自动预热秒杀库存、自动创建 Kafka topic）
-mvn clean package -DskipTests
-java -jar target/sun_life-0.0.1-SNAPSHOT.jar
+# 2. 分别启动 4 个服务（各开一个终端；seckill 启动时自动预热库存、自动创建 Kafka topic）
+cd hmdp-go
+go run ./services/user      # :8091
+go run ./services/shop      # :8092
+go run ./services/blog      # :8093（USER_SERVICE_URL 默认 http://127.0.0.1:8091）
+go run ./services/seckill   # :8094
+# 本地直连时按路径前缀访问对应端口；经网关访问用方式一的 8081
 ```
 
 ### 6.3 接口冒烟
@@ -348,7 +362,7 @@ java -jar target/sun_life-0.0.1-SNAPSHOT.jar
 
 ```powershell
 # 秒杀券 + Redis 库存 + 1000 个 token
-docker exec -i hmdp-mysql mysql -uroot -p123456 hmdp < perf/bench-voucher.sql
+docker exec -i hmdp-postgres psql -U postgres -d hmdp -v ON_ERROR_STOP=1 < perf/bench-voucher.sql
 docker exec hmdp-redis redis-cli SET seckill:stock:21 100000
 pwsh perf/gen_tokens.ps1 -Count 1000
 
@@ -390,21 +404,24 @@ jmeter -n -t perf/shop-detail-bench.jmx -JTHREADS=200 -JSERVER_PORT=8081 `
 | `service/impl/BlogServiceImpl.java` | 点赞 BitMap（userId 作 offset）+ 有界 ZSet TopN + 日 UV HyperLogLog + 点赞增量异步回写 |
 | `mq/LikeCountFlusher.java` | 点赞数定时批量回写 `tb_blog.liked`（改名取批、失败保留重试、Redisson 锁） |
 | `controller/BlogController.java` | 新增 `GET /blog/uv/{id}` 日 UV 查询 |
-| `pom.xml` / `application.yaml` / `deploy/Dockerfile` / `deploy/docker-compose.yml` | 升级 Java 21 / Spring Boot 3 / MySQL 8 / Redis 7，补齐 Boot 3 配置 |
+| `deploy/docker-compose.yml` | 升级 Redis 7，数据库由 MySQL 8 迁移到 PostgreSQL 16（Java 21 / Spring Boot 3 的构建文件已随 Go 重构删除） |
 | `perf/gen_tokens.ps1` / `perf/bench-voucher.sql` / `perf/shop-detail-bench.jmx` | 无 Python 依赖的压测数据准备与缓存 A/B 脚本 |
 | `perf/lock-failover-demo.ps1` | 复现 Redis 主从切换导致分布式锁失效，验证 DB 唯一索引兜底的必要性 |
 
 ### 7.2 目录结构
 
 ```
-src/main/java/com/hmdp/
-├── controller/    # 接口层
-├── service/       # 业务层（含秒杀改造）
-├── mq/            # Kafka 生产/消费/DLT/超时任务（新增）
-├── utils/         # Redis ID、锁、拦截器、缓存工具类
-├── config/        # Redisson/MyBatis/MVC 配置
-├── entity/ dto/ mapper/
+hmdp-go/
+├── pkg/                 # 公共库：配置、DB/Redis、本地缓存与失效广播、分布式锁、Kafka、HTTP 层
+└── services/
+    ├── user/            # user-service：登录、用户信息、签到
+    ├── shop/            # shop-service：商铺多级缓存、布隆过滤器、GEO
+    ├── blog/            # blog-service：笔记、点赞、关注、Feed、上传
+    └── seckill/         # seckill-service：优惠券、秒杀、Kafka 异步下单、超时关单
+deploy/                  # docker compose、nginx 网关、监控、建表脚本 db/hmdp.sql
 ```
+
+> 上文 Java 类名（`*ServiceImpl`、`LikeCountFlusher` 等）描述的是重构前的 Spring Boot 实现，已从仓库删除（见 git 历史），对应的 Go 实现在 `hmdp-go/services/` 下同名职责的文件里。
 
 ---
 
@@ -416,7 +433,12 @@ src/main/java/com/hmdp/
       [`docs/capacity-baseline-report.md`](docs/capacity-baseline-report.md)；
 - [x] 超时关单多实例互斥（Redisson 锁，集群内同一时刻只有一个实例执行）；
 - [ ] Lua 扣减成功与 Kafka 投递之间仍存在极小窗口，生产可用 outbox / 本地消息表彻底解决；
-- [x] Docker 一键启动（`deploy/`，MySQL/Redis/Kafka/应用 全容器化）。
+- [x] Docker 一键启动（`deploy/`，PostgreSQL/Redis/Kafka/应用 全容器化）；
+- [x] 存储层高可用：Redis 哨兵、PostgreSQL 主从自动切换、Kafka 3 broker（`deploy/docker-compose.ha.yml`），故障演练 0 丢单，见 [docs/high-availability.md](docs/high-availability.md)；
+- [x] 链路追踪：OpenTelemetry → Jaeger，跨服务与跨 Kafka 的完整链路；
+- [ ] PG 仲裁为单点脚本，生产应换 Patroni + etcd 或云数据库；Go 版尚未迁移库存对账任务（Redis 异步复制在主库宕机时可能丢最后几次扣减）。
+
+> 相对原版黑马点评的完整能力对比、与生产级的差距分级和补齐路线，见 [docs/production-gap.md](docs/production-gap.md)。
 
 ---
 

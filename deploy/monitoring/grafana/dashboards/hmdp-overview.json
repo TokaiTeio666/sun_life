@@ -809,7 +809,7 @@
     },
     {
       "type": "timeseries",
-      "title": "在途请求 vs Tomcat 线程",
+      "title": "在途请求 vs DB 并发闸",
       "id": 16,
       "gridPos": {
         "h": 8,
@@ -824,22 +824,22 @@
       "description": "Little 定律。在途请求逼近线程上限后，多出的并发只会排队，RT 线性上升",
       "targets": [
         {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
           "refId": "A",
           "expr": "sum(rate(http_server_requests_seconds_sum{job=\"hmdp-app\", uri!~\"/actuator.*\"}[1m]))",
-          "legendFormat": "在途请求（QPS × 平均 RT）",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          }
+          "legendFormat": "在途请求（QPS × 平均 RT）"
         },
         {
-          "refId": "B",
-          "expr": "sum(tomcat_threads_busy_threads{job=\"hmdp-app\"})",
-          "legendFormat": "Tomcat 繁忙线程",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
-          }
+          },
+          "refId": "B",
+          "expr": "sum(hmdp_db_gate_active{job=\"hmdp-app\"})",
+          "legendFormat": "DB 并发闸占用"
         }
       ],
       "fieldConfig": {
@@ -875,7 +875,7 @@
     },
     {
       "type": "row",
-      "title": "JVM 与连接池",
+      "title": "Go 运行时与过载保护",
       "id": 17,
       "collapsed": false,
       "gridPos": {
@@ -888,7 +888,7 @@
     },
     {
       "type": "timeseries",
-      "title": "Tomcat 繁忙线程",
+      "title": "goroutine",
       "id": 18,
       "gridPos": {
         "h": 8,
@@ -903,22 +903,13 @@
       "description": "",
       "targets": [
         {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
           "refId": "A",
-          "expr": "tomcat_threads_busy_threads{job=\"hmdp-app\", instance=~\"$instance\"}",
-          "legendFormat": "busy {{instance}}",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          }
-        },
-        {
-          "refId": "B",
-          "expr": "max(tomcat_threads_config_max_threads{job=\"hmdp-app\"})",
-          "legendFormat": "max",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          }
+          "expr": "go_goroutines{job=\"hmdp-app\", instance=~\"$instance\"}",
+          "legendFormat": "{{instance}}"
         }
       ],
       "fieldConfig": {
@@ -954,7 +945,7 @@
     },
     {
       "type": "timeseries",
-      "title": "Hikari 连接",
+      "title": "DB 并发闸",
       "id": 19,
       "gridPos": {
         "h": 8,
@@ -969,31 +960,22 @@
       "description": "pending 持续 > 0 = 连接池是瓶颈（或 DB 变慢）",
       "targets": [
         {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
           "refId": "A",
-          "expr": "hikaricp_connections_active{job=\"hmdp-app\", instance=~\"$instance\"}",
-          "legendFormat": "active {{instance}}",
+          "expr": "hmdp_db_gate_active{job=\"hmdp-app\", instance=~\"$instance\"}",
+          "legendFormat": "active {{instance}}"
+        },
+        {
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
-          }
-        },
-        {
+          },
           "refId": "B",
-          "expr": "hikaricp_connections_pending{job=\"hmdp-app\", instance=~\"$instance\"}",
-          "legendFormat": "pending {{instance}}",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          }
-        },
-        {
-          "refId": "C",
-          "expr": "max(hikaricp_connections_max{job=\"hmdp-app\"})",
-          "legendFormat": "max",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          }
+          "expr": "max(hmdp_db_gate_permits{job=\"hmdp-app\"})",
+          "legendFormat": "permits"
         }
       ],
       "fieldConfig": {
@@ -1029,7 +1011,7 @@
     },
     {
       "type": "timeseries",
-      "title": "Hikari 获取连接耗时",
+      "title": "过载拒绝（503/s）",
       "id": 20,
       "gridPos": {
         "h": 8,
@@ -1044,18 +1026,27 @@
       "description": "",
       "targets": [
         {
-          "refId": "A",
-          "expr": "rate(hikaricp_connections_acquire_seconds_sum{job=\"hmdp-app\", instance=~\"$instance\"}[1m]) / rate(hikaricp_connections_acquire_seconds_count{job=\"hmdp-app\", instance=~\"$instance\"}[1m])",
-          "legendFormat": "{{instance}}",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
-          }
+          },
+          "refId": "A",
+          "expr": "sum by (instance, reason) (rate(hmdp_overload_rejected_total{job=\"hmdp-app\", instance=~\"$instance\"}[1m]))",
+          "legendFormat": "DB 闸 {{reason}} {{instance}}"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "B",
+          "expr": "sum by (instance, reason) (rate(hmdp_http_busy_total{job=\"hmdp-app\", instance=~\"$instance\"}[1m]))",
+          "legendFormat": "HTTP {{reason}} {{instance}}"
         }
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "s",
+          "unit": "reqps",
           "custom": {
             "lineWidth": 1,
             "fillOpacity": 10,
@@ -1086,7 +1077,7 @@
     },
     {
       "type": "timeseries",
-      "title": "堆内存",
+      "title": "内存",
       "id": 21,
       "gridPos": {
         "h": 8,
@@ -1101,22 +1092,22 @@
       "description": "",
       "targets": [
         {
-          "refId": "A",
-          "expr": "sum by (instance) (jvm_memory_used_bytes{job=\"hmdp-app\", area=\"heap\", instance=~\"$instance\"})",
-          "legendFormat": "used {{instance}}",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
-          }
+          },
+          "refId": "A",
+          "expr": "go_memstats_heap_inuse_bytes{job=\"hmdp-app\", instance=~\"$instance\"}",
+          "legendFormat": "heap inuse {{instance}}"
         },
         {
-          "refId": "B",
-          "expr": "max(sum by (instance) (jvm_memory_max_bytes{job=\"hmdp-app\", area=\"heap\"}))",
-          "legendFormat": "max",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
-          }
+          },
+          "refId": "B",
+          "expr": "process_resident_memory_bytes{job=\"hmdp-app\", instance=~\"$instance\"}",
+          "legendFormat": "RSS {{instance}}"
         }
       ],
       "fieldConfig": {
@@ -1167,13 +1158,13 @@
       "description": "",
       "targets": [
         {
-          "refId": "A",
-          "expr": "sum by (instance, gc) (rate(jvm_gc_pause_seconds_sum{job=\"hmdp-app\", instance=~\"$instance\"}[1m]))",
-          "legendFormat": "{{instance}} {{gc}}",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
-          }
+          },
+          "refId": "A",
+          "expr": "rate(go_gc_duration_seconds_sum{job=\"hmdp-app\", instance=~\"$instance\"}[1m])",
+          "legendFormat": "{{instance}}"
         }
       ],
       "fieldConfig": {
@@ -1209,7 +1200,7 @@
     },
     {
       "type": "timeseries",
-      "title": "进程 CPU",
+      "title": "进程 CPU（核）",
       "id": 23,
       "gridPos": {
         "h": 8,
@@ -1224,18 +1215,18 @@
       "description": "",
       "targets": [
         {
-          "refId": "A",
-          "expr": "process_cpu_usage{job=\"hmdp-app\", instance=~\"$instance\"}",
-          "legendFormat": "{{instance}}",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
-          }
+          },
+          "refId": "A",
+          "expr": "rate(process_cpu_seconds_total{job=\"hmdp-app\", instance=~\"$instance\"}[1m])",
+          "legendFormat": "{{instance}}"
         }
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "percentunit",
+          "unit": "short",
           "custom": {
             "lineWidth": 1,
             "fillOpacity": 10,
@@ -1266,7 +1257,7 @@
     },
     {
       "type": "timeseries",
-      "title": "Lettuce 命令平均耗时",
+      "title": "Feed 分发",
       "id": 24,
       "gridPos": {
         "h": 8,
@@ -1281,18 +1272,36 @@
       "description": "",
       "targets": [
         {
-          "refId": "A",
-          "expr": "sum by (command) (rate(lettuce_command_completion_seconds_sum{job=\"hmdp-app\", instance=~\"$instance\"}[1m])) / sum by (command) (rate(lettuce_command_completion_seconds_count{job=\"hmdp-app\", instance=~\"$instance\"}[1m]))",
-          "legendFormat": "{{command}}",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
-          }
+          },
+          "refId": "A",
+          "expr": "sum by (bigv) (rate(hmdp_feed_fanout_total{job=\"hmdp-app\"}[1m]))",
+          "legendFormat": "分发 bigv={{bigv}}"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "B",
+          "expr": "sum(rate(hmdp_feed_pushed_total{job=\"hmdp-app\"}[1m]))",
+          "legendFormat": "写入收件箱条数"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "C",
+          "expr": "sum by (stage) (rate(hmdp_feed_failure_total{job=\"hmdp-app\"}[1m]))",
+          "legendFormat": "失败 {{stage}}"
         }
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "s",
+          "unit": "ops",
           "custom": {
             "lineWidth": 1,
             "fillOpacity": 10,
@@ -1323,7 +1332,7 @@
     },
     {
       "type": "timeseries",
-      "title": "每请求 Redis 命令数",
+      "title": "点赞回写",
       "id": 25,
       "gridPos": {
         "h": 8,
@@ -1338,18 +1347,27 @@
       "description": "容量模型里「每次请求访问 Redis 的次数」的实测值（3-1.3）",
       "targets": [
         {
-          "refId": "A",
-          "expr": "sum(rate(lettuce_command_completion_seconds_count{job=\"hmdp-app\", instance=~\"$instance\"}[1m])) / sum(rate(http_server_requests_seconds_count{job=\"hmdp-app\", uri!~\"/actuator.*\", instance=~\"$instance\"}[1m]))",
-          "legendFormat": "Redis 命令 / 请求",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
-          }
+          },
+          "refId": "A",
+          "expr": "sum(rate(hmdp_like_flushed_total{job=\"hmdp-app\"}[1m]))",
+          "legendFormat": "回写笔记数/s"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "B",
+          "expr": "sum(rate(hmdp_like_flush_failed_total{job=\"hmdp-app\"}[1m]))",
+          "legendFormat": "回写失败/s"
         }
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "unit": "ops",
           "custom": {
             "lineWidth": 1,
             "fillOpacity": 10,
@@ -1810,7 +1828,7 @@
     },
     {
       "type": "row",
-      "title": "MySQL",
+      "title": "PostgreSQL",
       "id": 34,
       "collapsed": false,
       "gridPos": {
@@ -1823,7 +1841,7 @@
     },
     {
       "type": "timeseries",
-      "title": "QPS / TPS",
+      "title": "事务 / 语句速率",
       "id": 35,
       "gridPos": {
         "h": 8,
@@ -1835,12 +1853,12 @@
         "type": "prometheus",
         "uid": "prometheus"
       },
-      "description": "",
+      "description": "TPS = 提交 + 回滚事务速率；语句 = pg_stat_statements 记录的语句执行速率（只含前 100 条耗时最高的语句，偏低估）",
       "targets": [
         {
           "refId": "A",
-          "expr": "rate(mysql_global_status_questions[1m])",
-          "legendFormat": "QPS",
+          "expr": "sum(rate(pg_stat_database_xact_commit{datname=\"hmdp\"}[1m]) + rate(pg_stat_database_xact_rollback{datname=\"hmdp\"}[1m]))",
+          "legendFormat": "TPS",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
@@ -1848,8 +1866,8 @@
         },
         {
           "refId": "B",
-          "expr": "sum(rate(mysql_global_status_commands_total{command=~\"commit|rollback\"}[1m]))",
-          "legendFormat": "TPS",
+          "expr": "sum(rate(pg_stat_statements_calls_total[1m]))",
+          "legendFormat": "语句/s",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
@@ -1889,7 +1907,7 @@
     },
     {
       "type": "timeseries",
-      "title": "语句类型",
+      "title": "元组读写速率",
       "id": 36,
       "gridPos": {
         "h": 8,
@@ -1901,12 +1919,39 @@
         "type": "prometheus",
         "uid": "prometheus"
       },
-      "description": "",
+      "description": "fetched = 索引 / 表扫描取回的行；inserted / updated / deleted = 写入行数",
       "targets": [
         {
           "refId": "A",
-          "expr": "rate(mysql_global_status_commands_total{command=~\"select|insert|update|delete\"}[1m])",
-          "legendFormat": "{{command}}",
+          "expr": "sum(rate(pg_stat_database_tup_fetched{datname=\"hmdp\"}[1m]))",
+          "legendFormat": "fetched",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "sum(rate(pg_stat_database_tup_inserted{datname=\"hmdp\"}[1m]))",
+          "legendFormat": "inserted",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        },
+        {
+          "refId": "C",
+          "expr": "sum(rate(pg_stat_database_tup_updated{datname=\"hmdp\"}[1m]))",
+          "legendFormat": "updated",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        },
+        {
+          "refId": "D",
+          "expr": "sum(rate(pg_stat_database_tup_deleted{datname=\"hmdp\"}[1m]))",
+          "legendFormat": "deleted",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
@@ -1946,7 +1991,7 @@
     },
     {
       "type": "timeseries",
-      "title": "连接",
+      "title": "连接与活跃会话",
       "id": 37,
       "gridPos": {
         "h": 8,
@@ -1962,7 +2007,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "mysql_global_status_threads_connected",
+          "expr": "sum(pg_stat_database_numbackends)",
           "legendFormat": "connected",
           "datasource": {
             "type": "prometheus",
@@ -1971,8 +2016,8 @@
         },
         {
           "refId": "B",
-          "expr": "mysql_global_status_threads_running",
-          "legendFormat": "running",
+          "expr": "pg_activity_active_backends",
+          "legendFormat": "active",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
@@ -1980,7 +2025,7 @@
         },
         {
           "refId": "C",
-          "expr": "mysql_global_variables_max_connections",
+          "expr": "pg_conn_limit_max_connections",
           "legendFormat": "max_connections",
           "datasource": {
             "type": "prometheus",
@@ -2021,7 +2066,7 @@
     },
     {
       "type": "timeseries",
-      "title": "行锁等待",
+      "title": "锁等待与死锁",
       "id": 38,
       "gridPos": {
         "h": 8,
@@ -2037,8 +2082,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "rate(mysql_global_status_innodb_row_lock_waits[1m])",
-          "legendFormat": "waits/s",
+          "expr": "pg_lock_waiting_sessions",
+          "legendFormat": "等锁会话数",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
@@ -2046,8 +2091,8 @@
         },
         {
           "refId": "B",
-          "expr": "rate(mysql_global_status_innodb_row_lock_time[1m]) / 1000",
-          "legendFormat": "等待时间（秒/秒）",
+          "expr": "sum(rate(pg_stat_database_deadlocks{datname=\"hmdp\"}[1m]))",
+          "legendFormat": "死锁/s",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
@@ -2087,7 +2132,7 @@
     },
     {
       "type": "timeseries",
-      "title": "慢查询（>200ms）",
+      "title": "最长活跃语句（秒）",
       "id": 39,
       "gridPos": {
         "h": 8,
@@ -2099,12 +2144,21 @@
         "type": "prometheus",
         "uid": "prometheus"
       },
-      "description": "",
+      "description": "当前仍在执行的语句里耗时最长的一条；PostgreSQL 没有慢查询计数器，慢语句明细看容器日志（log_min_duration_statement=200）",
       "targets": [
         {
           "refId": "A",
-          "expr": "rate(mysql_global_status_slow_queries[1m])",
-          "legendFormat": "slow/s",
+          "expr": "pg_activity_max_active_seconds",
+          "legendFormat": "最长活跃语句",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "pg_activity_idle_in_transaction_backends",
+          "legendFormat": "事务内空闲会话",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
@@ -2113,7 +2167,7 @@
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "ops",
+          "unit": "s",
           "custom": {
             "lineWidth": 1,
             "fillOpacity": 10,
@@ -2156,12 +2210,12 @@
         "type": "prometheus",
         "uid": "prometheus"
       },
-      "description": "",
+      "description": "按 queryid 区分（pg_stat_statements 只导出耗时最高的 100 条）；语句文本用 psql 查 pg_stat_statements 对照",
       "targets": [
         {
           "refId": "A",
-          "expr": "topk(8, rate(mysql_perf_schema_events_statements_seconds_total[5m]) / rate(mysql_perf_schema_events_statements_total[5m]))",
-          "legendFormat": "{{digest_text}}",
+          "expr": "topk(8, sum by (queryid) (rate(pg_stat_statements_seconds_total[5m])) / sum by (queryid) (rate(pg_stat_statements_calls_total[5m])))",
+          "legendFormat": "{{queryid}}",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
@@ -2470,31 +2524,31 @@
       "description": "",
       "targets": [
         {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
           "refId": "A",
-          "expr": "sum by (path) (rate(hmdp_seckill_orders_persisted_total[1m]))",
-          "legendFormat": "新建 {{path}}",
+          "expr": "sum by (path) (rate(hmdp_seckill_orders_created_total[1m]))",
+          "legendFormat": "新建 {{path}}"
+        },
+        {
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
-          }
-        },
-        {
+          },
           "refId": "B",
-          "expr": "sum(rate(hmdp_seckill_consume_duplicates_total[1m]))",
-          "legendFormat": "重复投递",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          }
+          "expr": "sum(rate(hmdp_seckill_orders_duplicate_total[1m]))",
+          "legendFormat": "重复投递"
         },
         {
-          "refId": "C",
-          "expr": "sum(rate(hmdp_seckill_consume_batch_fallback_total[1m]))",
-          "legendFormat": "批量降级",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
-          }
+          },
+          "refId": "C",
+          "expr": "sum(rate(hmdp_seckill_batch_fallback_total[1m]))",
+          "legendFormat": "批量降级"
         }
       ],
       "fieldConfig": {
@@ -2545,22 +2599,13 @@
       "description": "",
       "targets": [
         {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
           "refId": "A",
           "expr": "sum(rate(hmdp_seckill_stock_update_orders_sum[1m])) / sum(rate(hmdp_seckill_stock_update_orders_count[1m]))",
-          "legendFormat": "订单 / 库存 UPDATE",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          }
-        },
-        {
-          "refId": "B",
-          "expr": "sum(rate(hmdp_seckill_consume_batch_size_sum[1m])) / sum(rate(hmdp_seckill_consume_batch_size_count[1m]))",
-          "legendFormat": "消息 / poll",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          }
+          "legendFormat": "订单 / 库存 UPDATE"
         }
       ],
       "fieldConfig": {
@@ -2725,40 +2770,40 @@
       "description": "",
       "targets": [
         {
-          "refId": "A",
-          "expr": "sum by (rollback) (increase(hmdp_seckill_send_failures_total[5m]))",
-          "legendFormat": "发送失败 rollback={{rollback}}",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
-          }
+          },
+          "refId": "A",
+          "expr": "sum by (rollback) (increase(hmdp_seckill_send_failure_total[5m]))",
+          "legendFormat": "发送失败 rollback={{rollback}}"
         },
         {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
           "refId": "B",
           "expr": "sum(increase(hmdp_seckill_db_stock_short_total[5m]))",
-          "legendFormat": "DB 库存不足",
+          "legendFormat": "DB 库存不足"
+        },
+        {
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
-          }
-        },
-        {
+          },
           "refId": "C",
-          "expr": "sum(increase(hmdp_seckill_dead_letters_total[5m]))",
-          "legendFormat": "死信",
+          "expr": "sum(increase(hmdp_seckill_dead_letter_total[5m]))",
+          "legendFormat": "死信"
+        },
+        {
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
-          }
-        },
-        {
+          },
           "refId": "D",
           "expr": "sum(increase(hmdp_order_timeout_closed_total[5m]))",
-          "legendFormat": "超时关单",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          }
+          "legendFormat": "超时关单"
         }
       ],
       "fieldConfig": {
