@@ -2,7 +2,7 @@
 # 构建上下文：hmdp-go/
 #   docker build --build-arg SERVICE=shop -t hmdp-shop-service hmdp-go
 
-FROM golang:1.23-alpine AS build
+FROM golang:1.27-alpine AS build
 ARG SERVICE
 # 国内网络默认走 goproxy.cn；海外环境可 --build-arg GOPROXY=https://proxy.golang.org,direct
 ARG GOPROXY=https://goproxy.cn,direct
