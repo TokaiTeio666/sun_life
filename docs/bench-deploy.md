@@ -8,12 +8,12 @@
 | 机器 | 规格 | 运行的服务 |
 | --- | --- | --- |
 | 压测机 | 8 核 16 G | JMeter、`baseline.py`、造数与重置脚本 |
-| 应用机 | 16 核 32 G | app × N、nginx 网关、Prometheus、Grafana、三个 exporter、cAdvisor |
+| 应用机 | 16 核 32 G | 4 个 Go 服务各 N 副本、nginx 网关、Prometheus、Grafana、三个 exporter、cAdvisor |
 | PostgreSQL 机 | 8 核 16 G，SSD 云盘 200 G 以上 | postgres |
 | 中间件机 | 8 核 16 G，SSD 云盘 | redis、kafka |
 
 - 四台机器在同一可用区，全部走内网 IP；选独享型实例，不要用突发性能型（CPU 积分用完会被限速）。
-- 监控放在应用机上：Prometheus 靠 compose 网络内的 DNS 发现 app 的所有副本，跨机器发现不了。
+- 监控放在应用机上：Prometheus 靠 compose 网络内的 DNS 发现各服务的所有副本，跨机器发现不了。
   exporter 也在应用机上，远程连接 PostgreSQL / Redis / Kafka。它们加起来占不到 1 核。
 - PostgreSQL 机和中间件机的整机 CPU、磁盘 IO 没有接入 Prometheus，压测时用云厂商的主机监控或 `top` / `iostat` 看。
 
@@ -51,9 +51,8 @@
 
 | 变量 | 默认 | 作用 |
 | --- | --- | --- |
-| `APP_PG_ADDR` / `APP_REDIS_HOST` / `APP_REDIS_PORT` / `APP_KAFKA_BOOTSTRAP` | `postgres:5432` / `redis` / `6379` / `kafka:9092` | app 和 exporter 连接的中间件地址 |
+| `APP_PG_ADDR` / `APP_REDIS_HOST` / `APP_REDIS_PORT` / `APP_KAFKA_BOOTSTRAP` | `postgres:5432` / `redis` / `6379` / `kafka:9092` | 4 个服务和 exporter 连接的中间件地址 |
 | `KAFKA_EXTERNAL_HOST` / `KAFKA_EXTERNAL_PORT` | `localhost` / `9094` | Kafka 给 compose 网络外的客户端用的对外地址 |
-| `APP_JAVA_OPTS` | `-Xms256m -Xmx512m ...` | app 的 JVM 参数 |
 | `PG_MAX_CONNECTIONS` / `PG_SHARED_BUFFERS` / `PG_EFFECTIVE_CACHE_SIZE` / `PG_MAX_WAL_SIZE` | `100` / `128MB` / `4GB` / `1GB` | PostgreSQL 容量参数（`POSTGRES_PASSWORD` 为密码，宿主端口 `PG_PORT` 默认 5433） |
 | `APP_CPUS` | `2` | 每个服务副本的 CPU 上限（只在 `docker-compose.bench-app.yml` 里生效） |
 
@@ -84,7 +83,7 @@ docker exec hmdp-kafka /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-s
 ```
 
 如果第一行是 `localhost:9094`，说明 `KAFKA_EXTERNAL_HOST` 没有生效（漏配，或启动时没带 `--env-file`）。
-这时应用机上的 app 能连上 9094，但拿到的 broker 地址是 `localhost`，秒杀订单发不出去。改好后重新 `up -d kafka`。
+这时应用机上的服务能连上 9094，但拿到的 broker 地址是 `localhost`，秒杀订单发不出去。改好后重新 `up -d kafka`。
 
 **应用机**（叠加监控和应用机专用覆盖文件；Go 编译在镜像构建阶段完成，本机只需要 Docker）：
 
@@ -108,13 +107,13 @@ export NET=host PG_HOST=10.0.0.11 PG_PORT=5432 PG_PASSWORD=<密码> REDIS_HOST=1
 python3 perf/baseline/seed_data.py --tokens 5000
 
 # 2. 组件单测
-SYSBENCH=1 bash perf/baseline/component-bench.sh
+bash perf/baseline/component-bench.sh redis pg kafka
 ```
 
-造数后**在应用机上重启 app**，让布隆过滤器重新预热：
+造数后**在应用机上重启 4 个服务**，让布隆过滤器重新预热：
 
 ```bash
-docker compose $BENCH restart app frontend
+docker compose $BENCH restart shop-service user-service blog-service seckill-service frontend
 ```
 
 然后回到压测机：
@@ -127,7 +126,7 @@ python3 perf/baseline/baseline.py knee --jmx perf/mixed-bench.jmx --host 10.0.0.
 # 4. 扩展效率：压测机操作不了应用机的 docker，用 --manual-scale，每轮按提示到应用机上调副本数
 python3 perf/baseline/baseline.py scale --jmx perf/mixed-bench.jmx --host 10.0.0.10 \
     --token-file token.txt --prop SHOP_MAX=100000 --before-each "bash perf/baseline/reset-seckill.sh" \
-    --threads 1600 --replicas 1,2,4,6 --manual-scale
+    --threads 1600 --replicas 1,2,4 --manual-scale
 ```
 
 应用机上调副本数：
@@ -136,7 +135,11 @@ python3 perf/baseline/baseline.py scale --jmx perf/mixed-bench.jmx --host 10.0.0
 docker compose $BENCH up -d --no-build --no-recreate --scale user-service=4 --scale shop-service=4 --scale blog-service=4 --scale seckill-service=4 && docker compose $BENCH restart frontend
 ```
 
-副本数 × `DB_POOL_MAX` 要明显小于 `PG_MAX_CONNECTIONS`（PG 每个连接一个后端进程，连接多了内存和调度开销都上来）；示例配置是 6 × 30 = 180，上限 500。
+副本数 × `DB_POOL_MAX` 要明显小于 `PG_MAX_CONNECTIONS`（PG 每个连接一个后端进程，连接多了内存和调度开销都上来）。
+注意 `--replicas N` 会把**默认 4 个服务各自**扩到 N：示例 4 副本/服务 = 4 × 4 × 30 = 480，上限 500 已经接近；
+要扩到 6 副本/服务，先把 `DB_POOL_MAX` 降到 20（4 × 6 × 20 = 480）或调大 `PG_MAX_CONNECTIONS`。
+同一份 CPU 预算也要按 4 个服务算：4 × 4 副本 × `APP_CPUS=2` = 32 核，超过示例应用机的 16 核；
+做扩展效率时把 `APP_CPUS` 降到 1，或用 `--services shop-service` 只扩被测接口对应的服务。
 
 ## 预算有限：两台机器
 
@@ -158,15 +161,16 @@ docker compose --env-file deploy/bench.env -f deploy/docker-compose.yml -f deplo
 # 1. 资源隔离：给 WSL 限线程和内存，把剩下的核留给 Windows 上的 JMeter
 #    C:\Users\<user>\.wslconfig: memory=20GB / processors=16，然后 wsl --shutdown
 
-# 2. 用本机专用的环境变量启动（端口、密码、缓冲池、堆大小都在里面）
+# 2. 用本机专用的环境变量启动（端口、密码、缓冲池、连接数都在里面）
 cp deploy/bench.local.env.example deploy/bench.local.env
 docker compose --env-file deploy/bench.local.env \
   -f deploy/docker-compose.yml -f deploy/docker-compose.monitoring.yml --profile resources up -d --build
 
-# 3. 1/10 规模造数（约 150 MB，几十秒），然后重启 app 让布隆过滤器预热
+# 3. 1/10 规模造数（约 150–300 MB，几十秒），然后重启 4 个服务让布隆过滤器预热
 python perf/baseline/seed_data.py --users 100000 --shops 10000 --orders 1000000 \
     --feed-users 10000
-docker compose --env-file deploy/bench.local.env -f deploy/docker-compose.yml restart app frontend
+docker compose --env-file deploy/bench.local.env -f deploy/docker-compose.yml \
+    restart shop-service user-service blog-service seckill-service frontend
 
 # 4. 组件单测 + 单实例拐点
 bash perf/baseline/component-bench.sh redis pg kafka
@@ -182,14 +186,14 @@ python perf/baseline/baseline.py knee --jmx perf/mixed-bench.jmx --token-file to
 - **JMeter 在 Windows 宿主上跑**（如 `D:\apache-jmeter-5.6.3\bin`），不要放进 WSL，否则和被测服务抢同一个 cgroup；
 - 部署时如果 `auth.docker.io` 超时，可从镜像站拉基础镜像再打回原名，构建加 `--pull=false`；
 - `shared_buffers` 由启动参数 `PG_SHARED_BUFFERS` 决定（本机示例 4GB），改了要重启 postgres；`seed_data.py --shared-buffers-gb` 用 `ALTER SYSTEM` 改，同样要重启才生效；
-- 结果填进报告的「本机基线」一节，并注明「被测机 = 压测机」。
+- 结果填进 [capacity-baseline-go.md](capacity-baseline-go.md) 的「本机基线」一节，并注明「被测机 = 压测机」。
 
 ## 收尾与退租
 
 测完先留证据，再释放资源，否则云盘 / EIP 会继续计费：
 
 1. **拷回结果**：`perf/baseline/results/` 下的 `summary.md`、`results.json`、`component.md`，以及各面板的 Grafana 截图；
-   填进 [capacity-baseline-report.md](capacity-baseline-report.md)；
+   填进 [capacity-baseline-go.md](capacity-baseline-go.md)；
 2. **保留配置**：`deploy/bench.env`（含内网 IP 与密码）拷回本地；业务数据不用导，`seed_data.py` 可以按目标规模重新生成；
 3. **云控制台逐项释放**：实例 → 弹性公网 IP（EIP）→ 云盘 → 快照 → 带宽包 / 负载均衡。
    **只释放实例的话，独立云盘和 EIP 仍会按天计费**；

@@ -163,10 +163,11 @@ sequenceDiagram
 
 ---
 
-## 五、性能压测（JMeter 实测 · Java 版本历史数据）
+## 五、性能压测（JMeter 实测）
 
-> 注：本章数据均在 **Java（Spring Boot）+ MySQL 8** 版本上测得（2026-11 迁移 PostgreSQL 16、2026-12 Go 重写之前），
-> 用来说明设计取舍与瓶颈位置；Go + PostgreSQL 版本的数字需要重新实测（见第八节）。
+> 注：5.1–5.6 的数据在 **Java（Spring Boot）+ MySQL 8** 版本上测得（2026-11 迁移 PostgreSQL 16、2026-12 Go 重写之前），
+> 用来说明设计取舍与瓶颈位置；**当前 Go + PostgreSQL 版本的本机实测见 5.7**（完整报告：
+> [docs/capacity-baseline-go.md](docs/capacity-baseline-go.md)）。
 
 ### 5.1 压测口径
 
@@ -261,8 +262,41 @@ sequenceDiagram
 6. 阶段 3-1 的本机基线（5.5）进一步证明：读路径不是瓶颈，秒杀的硬上限是单券热点行写；混合场景的拖尾在应用侧的
    热门笔记 / Feed，所以 3-2 先做低风险的应用层优化，库存分段只在目标单券峰值超过约 2k/s 时才做。
 
-> 完整数据：`perf/report-*/statistics.json` 与 `perf/*.jtl`（本地生成，未入库）；
-> 复现步骤见 `perf/README.md`。
+### 5.7 Go 微服务 + PostgreSQL 本机基线（2026-12-08）
+
+当前代码（4 个 Go 服务 + PostgreSQL 16）在本机重测，口径与 5.5 相同：**压测机 = 被测机**，
+Docker Desktop（WSL2）16 vCPU / 20 GB，JMeter 在 Windows 宿主；数据量 10 万用户 / 1 万店铺 /
+5 万笔记 / 30 万关注 / 100 万订单（288 MB）。完整报告见
+[docs/capacity-baseline-go.md](docs/capacity-baseline-go.md)。
+
+组件上限（客户端同机，下限值）：
+
+| 组件 | 结果 |
+| --- | --- |
+| Redis GET / HGETALL / 单券 `seckill.lua` | 13.2 万 / 12.3 万 / 11.9 万 ops/s，P99 < 0.8 ms |
+| PostgreSQL 主键点查 / 热门笔记 | 30.9 万 / 25.5 万 次/s |
+| PostgreSQL 热点行扣库存 | 单条 **334 单/s**；批量 24 条约 321 次/s ⇒ **约 7,700 单/s** |
+| Kafka 生产（acks=all）/ 消费 | 59.2 万 条/s / 144 万 条/s |
+
+单实例拐点（P99 < 100 ms，错误率 < 0.1%）：
+
+| 场景 | 拐点并发 / QPS | 安全容量（×60–70%） | 先到顶的 |
+| --- | ---: | ---: | --- |
+| 店铺详情 `/shop/{id}` | 200 / 23,907–24,369（P99 21 ms） | 14.3k–17.0k | 300+ 并发约 50s 后 nginx 集中返回 502 |
+| 秒杀 `/voucher-order/seckill/21` | 200 / 18,000–22,465（两轮） | 10.8k–12.6k（保守） | 请求侧 Lua + 网关连接 |
+| 混合场景（店铺 70 / 笔记 15 / Feed 10 / 秒杀 5） | 400 / 23,508（600 并发 23,797 / P99 88 ms） | 14.1k–16.5k | 400 后 QPS 走平；网关/压测端 |
+
+- 拐点时 4 个应用合计均值 **1.3–2.3 核**（峰值 3–5 核）、Redis 均值 ≤0.35 核（峰值 0.67）、
+  PostgreSQL ≤0.14 核、Kafka ≤0.5 核，**没有共享组件饱和**；
+- 300–400 并发的失败全部是 nginx 502，且集中在每级最后 8–24s（健康期 P99 仍超 SLO，拐点结论不变）；
+  网关使用变量 `proxy_pass http://$hmdp_backend`，可能使 `upstream keepalive` 失效，是下一步优先验证项；
+- 与 Java + MySQL 历史基线相比：混合吞吐约 **+39%–43%**、秒杀约 **+20%–50%**，混合拐点时应用 CPU 从约 6.6 核降到约 2.3 核；
+  PostgreSQL 单券热点行从 83 单/s 提升到 **334 单/s**（批量聚合约 7,700 单/s）；
+- 待补：分机扩展效率（`--scale`）、Go 版缓存 A/B、更长稳态压测与网关静态 upstream 路由复测。
+
+> 完整数据：Java 版在 `perf/report-*/statistics.json` 与 `perf/*.jtl`（本地生成，未入库）；
+> Go 版的结果摘要已入库到 `perf/baseline/results/20261208-*`。复现步骤见 `perf/README.md` 与
+> [docs/capacity-baseline-go.md](docs/capacity-baseline-go.md)。
 
 ---
 
@@ -384,7 +418,7 @@ sun_life/
 - [x] Docker 一键启动；4 个服务可各自多副本，网关负载均衡与秒杀限流；
 - [x] 存储层高可用（Redis 哨兵、PG 主从自动切换、Kafka 3 broker），故障演练 0 丢单；
 - [x] 监控告警、链路追踪、CI（静态检查 + 单测 + 端到端冒烟 + 规则校验）；
-- [ ] **Go + PostgreSQL 版本的容量基线未重测**，第五节数字为 Java 时期结果；分机扩展效率也未实测；
+- [x] Go + PostgreSQL 版本的本机容量基线已重测（见 5.7 与 [docs/capacity-baseline-go.md](docs/capacity-baseline-go.md)）；分机扩展效率仍未实测；
 - [x] 秒杀 outbox 与库存对账（崩溃 / Kafka 不可用 / 漂移演练 0 静默丢单）、goose schema 迁移、PG PITR 备份（演练 RTO 4.6s）；
 - [x] 日志聚合（Loki，按 traceId 串起请求与异步落库）、Alertmanager 分级告警到 IM + runbook、blog → user 熔断降级；
 - [ ] HA 编排的 PG 主从尚未接入 WAL-G 归档（见 [docs/backup-restore.md](docs/backup-restore.md)）；

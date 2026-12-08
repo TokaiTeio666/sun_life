@@ -10,8 +10,11 @@
   python perf/baseline/sample_metrics.py --duration 600 --out perf/baseline/results/metrics.csv
   # 另一个终端跑 baseline.py knee / scale
 
-列：时间、接口 QPS / P99 / 5xx、各容器 CPU、Hikari pending、PostgreSQL 活跃会话与锁等待、Redis 命令数。
+列：时间、接口 QPS / P99 / 5xx、各容器 CPU、DB 并发闸（等连接）、PostgreSQL 活跃会话与锁等待、Redis 命令数。
 只用标准库，需要 Python 3.8+。
+
+> Go 版说明：容器名是 compose 默认的 sun_life-<service>-N；Go 服务没有 Hikari 连接池指标，
+> 改用 hmdp_db_gate_active（回源 DB 并发闸内请求数）/ hmdp_overload_rejected_total（过载拒绝速率）。
 """
 import argparse
 import csv
@@ -23,20 +26,28 @@ import urllib.parse
 import urllib.request
 from datetime import datetime
 
-# 列名 -> PromQL。容器名来自 docker-compose 的 container_name（app 多副本时是 sun_life-app-N）。
+# 列名 -> PromQL。容器名来自 compose 默认命名（4 个服务各副本是 sun_life-<service>-N），
+# 中间件是 docker-compose 里固定的 container_name（hmdp-redis / hmdp-postgres / hmdp-kafka）。
 QUERIES = {
     # 接口层：HTTP QPS / 全局 P99 / 5xx 速率
     "qps": "sum(rate(http_server_requests_seconds_count[30s]))",
     "p99_ms": "1000 * histogram_quantile(0.99, sum(rate(http_server_requests_seconds_bucket[30s])) by (le))",
     "err_5xx": 'sum(rate(http_server_requests_seconds_count{status=~"5.."}[30s]))',
     # 应用与共享组件的 CPU（单位：核）
-    "app_cpu": 'sum(rate(container_cpu_usage_seconds_total{name=~"sun_life-app-.*"}[30s]))',
+    "app_cpu": 'sum(rate(container_cpu_usage_seconds_total{name=~"sun_life-(user|shop|blog|seckill)-service-.*"}[30s]))',
+    "user_cpu": 'sum(rate(container_cpu_usage_seconds_total{name=~"sun_life-user-service-.*"}[30s]))',
+    "shop_cpu": 'sum(rate(container_cpu_usage_seconds_total{name=~"sun_life-shop-service-.*"}[30s]))',
+    "blog_cpu": 'sum(rate(container_cpu_usage_seconds_total{name=~"sun_life-blog-service-.*"}[30s]))',
+    "seckill_cpu": 'sum(rate(container_cpu_usage_seconds_total{name=~"sun_life-seckill-service-.*"}[30s]))',
+    # 网关：高 QPS 单接口压测时它往往比业务服务更早到顶
+    "nginx_cpu": 'sum(rate(container_cpu_usage_seconds_total{name="hmdp-frontend"}[30s]))',
     "redis_cpu": 'sum(rate(container_cpu_usage_seconds_total{name="hmdp-redis"}[30s]))',
     "pg_cpu": 'sum(rate(container_cpu_usage_seconds_total{name="hmdp-postgres"}[30s]))',
     "kafka_cpu": 'sum(rate(container_cpu_usage_seconds_total{name="hmdp-kafka"}[30s]))',
-    # 应用侧的排队信号：Hikari 等连接数（虚拟线程下看这个，不看 tomcat 线程）
-    "hikari_pending": "sum(hikaricp_connections_pending)",
-    "hikari_active": "sum(hikaricp_connections_active)",
+    # 应用侧的排队信号：Go 版没有 Hikari，看回源 DB 并发闸（满了立即 503，不再排队等连接）
+    "db_gate_active": "sum(hmdp_db_gate_active)",
+    "db_gate_permits": "sum(hmdp_db_gate_permits)",
+    "overload_rejected_s": "sum(rate(hmdp_overload_rejected_total[30s]))",
     # PostgreSQL（postgres-exporter）：活跃会话、正在等锁的会话数（热点行锁）、事务提交速率、死锁速率
     "pg_active_sessions": "sum(pg_activity_active_backends)",
     "pg_idle_in_tx": "sum(pg_activity_idle_in_transaction_backends)",
@@ -79,6 +90,7 @@ def main():
         qf.write("# 本文件由 sample_metrics.py 生成，记录每个 CSV 列的 PromQL\n")
         for k, v in QUERIES.items():
             qf.write(f"{k}\t{v}\n")
+        qf.flush()   # 被 kill 时也保证 PromQL 清单落盘（CSV 每行都 flush）
         w = csv.writer(f)
         w.writerow(cols)
         f.flush()

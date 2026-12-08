@@ -1,0 +1,2 @@
+# 由 Prometheus 保留数据补采（2026-12-08 01:10），列：time,nginx_cpu
+nginx_cpu	sum(rate(container_cpu_usage_seconds_total{name="hmdp-frontend"}[30s]))

@@ -60,6 +60,8 @@ def run_jmeter(args, jmx: Path, threads: int, out_dir: Path, extra_props: dict) 
 
 
 def parse_statistics(path: Path) -> dict:
+    # 注意：JMeter HTML 报告的 pct* 是聚合值，与按 run.jtl 逐样本重算的 P95/P99 可能不同
+    # （实测最多差约 2 倍）；做 SLO 判定时应以原始 JTL 为准。
     stats = json.loads(path.read_text(encoding="utf-8"))
     total = stats["Total"]
     per_api = {k: v for k, v in stats.items() if k != "Total"}
@@ -202,7 +204,8 @@ def scale_report(rows: list[dict], args) -> str:
     if first_bad:
         lines += [
             f"**{first_bad['replicas']} 副本时效率降到 {first_bad['efficiency']:.2f}**。对照同一时间段的 Grafana：",
-            "Redis 主线程 CPU 接近 100%、PostgreSQL 锁等待会话 / 连接数、Kafka lag、Hikari pending，",
+            "Redis 主线程 CPU 接近 100%、PostgreSQL 锁等待会话 / 连接数、Kafka lag、"
+            "回源 DB 并发闸（hmdp_db_gate_active / hmdp_overload_rejected_total），",
             "先饱和的那个组件就是 3-2 的第一优先级。",
         ]
     else:

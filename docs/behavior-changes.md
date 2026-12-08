@@ -372,11 +372,11 @@ DB 订单 2000 行、DB 与 Redis 库存都是 98000；期间 `INCR` 0 次（`OR
 
 | 项 | 之前 | 之后 |
 | --- | --- | --- |
-| 后端容器 | 单个 `hmdp-app`，直接映射宿主 8081 | 服务 `app` 无固定容器名（`sun_life-app-N`），不映射宿主端口，可 `--scale app=N` |
-| 宿主 8081 | 直连 app | 由 `hmdp-frontend`（nginx）监听并负载均衡到所有副本，路径与之前一致 |
-| 宿主 8080 | 前端 + `/api` 代理到单个 app | 前端 + `/api` 负载均衡；秒杀接口按 IP 限流 20r/s（burst 40），超出返回 `429` |
-| 看后端日志 | `docker logs hmdp-app` | `docker compose -f deploy/docker-compose.yml logs app` |
-| 扩缩容 | 不支持 | `docker compose -f deploy/docker-compose.yml up -d --scale app=3`，随后 `restart frontend` |
+| 后端容器 | 单个 `hmdp-app`，直接映射宿主 8081 | 4 个 Go 服务（user / shop / blog / seckill），无固定容器名（`sun_life-<service>-N`），不映射宿主端口，可分别 `--scale` |
+| 宿主 8081 | 直连 app | 由 `hmdp-frontend`（nginx）监听并负载均衡到各服务的所有副本，路径与之前一致 |
+| 宿主 8080 | 前端 + `/api` 代理到单个 app | 前端 + `/api` 按路径前缀路由到 4 个服务；秒杀接口按 IP 限流 20r/s（burst 40），超出返回 `429` |
+| 看后端日志 | `docker logs hmdp-app` | `docker compose -f deploy/docker-compose.yml logs seckill-service`（或 user/shop/blog-service） |
+| 扩缩容 | 不支持 | `docker compose -f deploy/docker-compose.yml up -d --scale seckill-service=3`，随后 `restart frontend`（重新解析副本 IP） |
 | 上传图片 | 写本机硬编码目录 | 共享卷 `hmdp-upload-data`：app 挂 `/data/upload/blogs`，nginx 挂 `/usr/share/nginx/upload/imgs/blogs`（只读）；nginx 先找镜像内示例图，再找上传卷 |
 | 超时关单 | 每个实例都执行 | Redisson 锁保证同一时刻只有一个实例执行 |
 | 点赞数回写 | 每个实例都执行 | `LIKE_ASYNC_FLUSH` 透传到 app 容器；回写任务由 Redisson 锁保证只有一个实例执行 |

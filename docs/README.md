@@ -24,7 +24,8 @@
 | 文档 | 内容 |
 | --- | --- |
 | [solved-problems.md](solved-problems.md) | 已解决问题记录：现象、根因、修复、验证 |
-| [capacity-baseline-report.md](capacity-baseline-report.md) | 本机容量基线与瓶颈归因（历史：Java + MySQL 时期测得） |
+| [capacity-baseline-go.md](capacity-baseline-go.md) | **当前版本**（Go 微服务 + PostgreSQL 16）的本机容量基线：组件单测、三组拐点、瓶颈归因 |
+| [capacity-baseline-report.md](capacity-baseline-report.md) | 历史容量基线与瓶颈归因（Java + MySQL 时期测得） |
 | [stability-drills.md](stability-drills.md) | 杀副本 / Redis 重启 / Kafka 停机 / 过载演练（历史：Java 时期）；第 6 节为 Go 版 S1 / S2 演练（一致性、PITR、可观测、降级） |
 | [behavior-changes.md](behavior-changes.md) | 各阶段优化对外可见的行为变化、MySQL → PostgreSQL 迁移（历史：Java 时期）；第 8 节为 S1 / S2 生产化变更 |
 

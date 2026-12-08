@@ -1,0 +1,59 @@
+{
+  "kind": "knee",
+  "args": {
+    "cmd": "knee",
+    "jmx": "perf/seckill-bench.jmx",
+    "host": "127.0.0.1",
+    "port": "8081",
+    "duration": 60,
+    "token_file": "token.txt",
+    "jmeter": "jmeter",
+    "prop": null,
+    "slo_p99_ms": 100.0,
+    "max_error": 0.001,
+    "before_each": "bash perf/baseline/reset-seckill.sh",
+    "cooldown": 10,
+    "out": null,
+    "threads": "200,400,600",
+    "flat_gain": 0.05,
+    "keep_going": false
+  },
+  "rows": [
+    {
+      "qps": 22464.182611614637,
+      "samples": 1338416,
+      "mean_ms": 8.797875249548206,
+      "p90_ms": 13.0,
+      "p95_ms": 14.0,
+      "p99_ms": 17.0,
+      "error_ratio": 0.0,
+      "per_api": {
+        "秒杀接口": {
+          "qps": 22464.182611614637,
+          "p99_ms": 17.0,
+          "error_ratio": 0.0
+        }
+      },
+      "threads": 200,
+      "verdict": "ok"
+    },
+    {
+      "qps": 14023.74525094981,
+      "samples": 841593,
+      "mean_ms": 28.148910459093564,
+      "p90_ms": 405.0,
+      "p95_ms": 524.0,
+      "p99_ms": 612.0,
+      "error_ratio": 0.07853915,
+      "per_api": {
+        "秒杀接口": {
+          "qps": 14023.74525094981,
+          "p99_ms": 612.0,
+          "error_ratio": 0.07853915
+        }
+      },
+      "threads": 400,
+      "verdict": "P99 612ms > SLO 100ms"
+    }
+  ]
+}

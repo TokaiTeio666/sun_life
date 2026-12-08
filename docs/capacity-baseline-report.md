@@ -1,4 +1,7 @@
-# 容量基线报告
+# 容量基线报告（Java + MySQL 历史版）
+
+> **当前版本的基线见 [capacity-baseline-go.md](capacity-baseline-go.md)**（Go 微服务 + PostgreSQL 16，2026-12-08 实测）。
+> 本文的绝对数字、JFR 证据和连接池结论仍可用于理解设计取舍，但工具链（MySQL / sysbench / Hikari / JFR）已随 Java 版删除。
 
 > 状态：**本机受控基线**（2026-11-24）。压测客户端与整套服务跑在同一台开发机上，
 > 所有绝对数字只代表这台机器的**下限**，不能当作云端或线上容量承诺。

@@ -494,8 +494,8 @@ class Seeder:
         a = self.a
         print(
             "\n接下来：\n"
-            "  1. 重启 app，让布隆过滤器重新预热（不重启的话要等定时增量同步，默认 1 分钟一轮）：\n"
-            "       docker compose -f deploy/docker-compose.yml restart app frontend\n"
+            "  1. 重启 4 个 Go 服务（shop-service 启动时预热布隆过滤器；不重启要等定时增量同步，默认 1 分钟一轮）：\n"
+            "       docker compose -f deploy/docker-compose.yml restart shop-service user-service blog-service seckill-service frontend\n"
             "  2. 重新生成 token：python perf/baseline/seed_data.py --steps tokens --tokens 2000\n"
             f"  3. 压测时加 --prop SHOP_MAX={a.shops}，例如：\n"
             f"       python perf/baseline/baseline.py knee --jmx perf/shop-detail-bench.jmx --prop SHOP_MAX={a.shops}\n",

@@ -1,7 +1,8 @@
 # 容量基线测量（阶段 3-1.2 / 3-1.3）
 
 > 方法见 [../../plan/phase3-architecture-plan.md](../../plan/phase3-architecture-plan.md) 3-1.2–3-1.4；
-> 结果填进 [../../docs/capacity-baseline-report.md](../../docs/capacity-baseline-report.md)。
+> **当前 Go 微服务 + PostgreSQL 的实测结果**填进 [../../docs/capacity-baseline-go.md](../../docs/capacity-baseline-go.md)，
+> 历史 Java + MySQL 基线见 [../../docs/capacity-baseline-report.md](../../docs/capacity-baseline-report.md)。
 
 ## 为什么不能直接用 perf/README.md 里的数字
 
@@ -14,11 +15,12 @@
 
 - **压测机与被测服务分开部署**。同机时压测机抢 CPU，副本越多越被低估；分机部署步骤见 [../../docs/bench-deploy.md](../../docs/bench-deploy.md)；
 - 没有条件分机时，按 [../../docs/bench-deploy.md](../../docs/bench-deploy.md) 的「完全不想租服务器：本机基线」跑：
-  结果只能当这台机器的下限，并且跳过扩展效率（第 3 步）。2026-11-24 的实测见
+  结果只能当这台机器的下限，并且跳过扩展效率（第 3 步）。Go + PostgreSQL 的实测见
+  [../../docs/capacity-baseline-go.md](../../docs/capacity-baseline-go.md)，Java + MySQL 历史数据见
   [../../docs/capacity-baseline-report.md](../../docs/capacity-baseline-report.md)；
 - 被测环境带监控启动：`docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.monitoring.yml up -d --build`；
 - 不要叠加 `docker-compose.tracing.yml`（agent 有开销）；
-- 每轮压测时 Grafana 时间范围对准压测窗口，截图「容量」「JVM 与连接池」「Redis」「PostgreSQL」「Kafka」几组面板存档。
+- 每轮压测时 Grafana 时间范围对准压测窗口，截图「容量」「应用与连接池」「Redis」「PostgreSQL」「Kafka」几组面板存档。
 
 > 2026-11-24 之前的基线数字是在 MySQL 8 上测的；项目已迁移到 PostgreSQL 16，下面的命令都是 PostgreSQL 版本，
 > 历史数字不能直接和 PostgreSQL 上的新结果对比（引擎、索引结构、热点行锁实现都不同），需要重测。
@@ -42,7 +44,12 @@ python perf/baseline/seed_data.py --users 100000 --shops 10000 --orders 1000000 
 - 订单没有「未支付」状态、秒杀券活动都已结束，不会触发超时关单，也不会拖慢应用启动；
 - 灌数会话设 `synchronous_commit = off`（提交不等 WAL 刷盘，进度与数据同事务，断电后重跑即可续上）；PostgreSQL 无法关闭 WAL，所以没有 MySQL 版的 `--keep-binlog`。
 
-灌完后**重启 app**（布隆过滤器启动时预热；不重启也会在 1 分钟内由定时增量同步补上）、重新生成 token，压测时加 `--prop SHOP_MAX=100000`。
+灌完后**重启 4 个 Go 服务**（shop-service 启动时预热布隆过滤器；不重启也会在 1 分钟内由定时增量同步补上）、
+重新生成 token，压测时加 `--prop SHOP_MAX=100000`：
+
+```bash
+docker compose -f deploy/docker-compose.yml restart shop-service user-service blog-service seckill-service frontend
+```
 PostgreSQL 默认的 `shared_buffers` 只有 128M，放不下这些数据。它不能在线修改：`--shared-buffers-gb`（旧名 `--buffer-pool-gb`）
 只会执行 `ALTER SYSTEM SET shared_buffers` 写入 `postgresql.auto.conf` 并提示退出，
 需要 `docker restart hmdp-postgres` 后再重跑本命令；如果 compose 用 `command: -c shared_buffers=...` 启动，命令行参数优先，要直接改 compose。
@@ -112,7 +119,7 @@ python perf/baseline/baseline.py scale --jmx perf/mixed-bench.jmx --token-file t
 
 脚本依次把 `--services` 里的服务（默认 4 个全部）`--scale` 到 N、等所有副本 healthy、重启网关、预热 15s，再正式压测。
 `扩展效率 = N 副本 QPS ÷ (N × 单副本 QPS)`，**哪一级之后效率掉到 0.7 以下，就说明某个共享组件到顶了**——
-对照同一时段的 Redis CPU、PostgreSQL 锁等待会话（`pg_lock_waiting_sessions`）/ 连接数（`pg_stat_database_numbackends`）、Kafka lag、Hikari pending，先饱和的就是改造的第一优先级。
+对照同一时段的 Redis CPU、PostgreSQL 锁等待会话（`pg_lock_waiting_sessions`）/ 连接数（`pg_stat_database_numbackends`）、Kafka lag，以及 Go 版的回源 DB 并发闸（`hmdp_db_gate_active` / `hmdp_overload_rejected_total`），先饱和的就是改造的第一优先级。
 
 - `--threads` 要大到能压满最大副本数（例如单副本拐点并发 × 最大副本数），否则高副本数时是压力不够而不是效率低；
 - PostgreSQL `max_connections` 默认 100（每个连接是一个后端进程，开销比 MySQL 线程大），4 副本 × `DB_POOL_MAX=30` = 120 就会超，

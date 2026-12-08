@@ -1,0 +1,61 @@
+{
+  "kind": "knee",
+  "args": {
+    "cmd": "knee",
+    "jmx": "perf/shop-detail-bench.jmx",
+    "host": "127.0.0.1",
+    "port": "8081",
+    "duration": 60,
+    "token_file": null,
+    "jmeter": "jmeter",
+    "prop": [
+      "SHOP_MAX=10000"
+    ],
+    "slo_p99_ms": 100.0,
+    "max_error": 0.001,
+    "before_each": null,
+    "cooldown": 10,
+    "out": null,
+    "threads": "200,300,400",
+    "flat_gain": 0.05,
+    "keep_going": false
+  },
+  "rows": [
+    {
+      "qps": 23903.731792062008,
+      "samples": 1430973,
+      "mean_ms": 8.269317450434379,
+      "p90_ms": 16.0,
+      "p95_ms": 21.0,
+      "p99_ms": 32.0,
+      "error_ratio": 0.0,
+      "per_api": {
+        "商铺详情": {
+          "qps": 23903.731792062008,
+          "p99_ms": 32.0,
+          "error_ratio": 0.0
+        }
+      },
+      "threads": 200,
+      "verdict": "ok"
+    },
+    {
+      "qps": 20105.997698964533,
+      "samples": 1205817,
+      "mean_ms": 14.793552421304415,
+      "p90_ms": 201.0,
+      "p95_ms": 254.0,
+      "p99_ms": 360.0,
+      "error_ratio": 0.011667608000000001,
+      "per_api": {
+        "商铺详情": {
+          "qps": 20105.997698964533,
+          "p99_ms": 360.0,
+          "error_ratio": 0.011667608000000001
+        }
+      },
+      "threads": 300,
+      "verdict": "P99 360ms > SLO 100ms"
+    }
+  ]
+}

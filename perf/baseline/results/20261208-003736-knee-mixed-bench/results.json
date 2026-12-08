@@ -1,0 +1,157 @@
+{
+  "kind": "knee",
+  "args": {
+    "cmd": "knee",
+    "jmx": "perf/mixed-bench.jmx",
+    "host": "127.0.0.1",
+    "port": "8081",
+    "duration": 60,
+    "token_file": "token.txt",
+    "jmeter": "jmeter",
+    "prop": [
+      "SHOP_MAX=10000"
+    ],
+    "slo_p99_ms": 100.0,
+    "max_error": 0.001,
+    "before_each": "bash perf/baseline/reset-seckill.sh",
+    "cooldown": 10,
+    "out": null,
+    "threads": "50,100,200,400",
+    "flat_gain": 0.05,
+    "keep_going": false
+  },
+  "rows": [
+    {
+      "qps": 14170.20599564562,
+      "samples": 846103,
+      "mean_ms": 3.321934799900377,
+      "p90_ms": 5.0,
+      "p95_ms": 6.0,
+      "p99_ms": 9.0,
+      "error_ratio": 0.0,
+      "per_api": {
+        "POST /voucher-order/seckill/{id}": {
+          "qps": 709.3955454179525,
+          "p99_ms": 7.0,
+          "error_ratio": 0.0
+        },
+        "GET /shop/{id}": {
+          "qps": 9919.326745938704,
+          "p99_ms": 8.0,
+          "error_ratio": 0.0
+        },
+        "GET /blog/hot": {
+          "qps": 2127.430602118815,
+          "p99_ms": 9.0,
+          "error_ratio": 0.0
+        },
+        "GET /blog/of/follow": {
+          "qps": 1418.376584188292,
+          "p99_ms": 10.0,
+          "error_ratio": 0.0
+        }
+      },
+      "threads": 50,
+      "verdict": "ok"
+    },
+    {
+      "qps": 17977.492877492878,
+      "samples": 1072717,
+      "mean_ms": 5.276895024503457,
+      "p90_ms": 9.0,
+      "p95_ms": 10.0,
+      "p99_ms": 14.0,
+      "error_ratio": 0.0,
+      "per_api": {
+        "POST /voucher-order/seckill/{id}": {
+          "qps": 899.6007515265383,
+          "p99_ms": 11.0,
+          "error_ratio": 0.0
+        },
+        "GET /shop/{id}": {
+          "qps": 12584.699178816827,
+          "p99_ms": 14.0,
+          "error_ratio": 0.0
+        },
+        "GET /blog/hot": {
+          "qps": 2698.212249278862,
+          "p99_ms": 17.0,
+          "error_ratio": 0.0
+        },
+        "GET /blog/of/follow": {
+          "qps": 1799.080937845906,
+          "p99_ms": 19.0,
+          "error_ratio": 0.0
+        }
+      },
+      "threads": 100,
+      "verdict": "ok"
+    },
+    {
+      "qps": 20933.550248222193,
+      "samples": 1248142,
+      "mean_ms": 9.128028701862947,
+      "p90_ms": 14.0,
+      "p95_ms": 17.0,
+      "p99_ms": 25.0,
+      "error_ratio": 0.0,
+      "per_api": {
+        "POST /voucher-order/seckill/{id}": {
+          "qps": 1047.5031064244215,
+          "p99_ms": 21.0,
+          "error_ratio": 0.0
+        },
+        "GET /shop/{id}": {
+          "qps": 14654.266738226217,
+          "p99_ms": 20.0,
+          "error_ratio": 0.0
+        },
+        "GET /blog/hot": {
+          "qps": 3142.4806539875444,
+          "p99_ms": 30.0,
+          "error_ratio": 0.0
+        },
+        "GET /blog/of/follow": {
+          "qps": 2094.903988183161,
+          "p99_ms": 37.0,
+          "error_ratio": 0.0
+        }
+      },
+      "threads": 200,
+      "verdict": "ok"
+    },
+    {
+      "qps": 22363.721709974852,
+      "samples": 1333996,
+      "mean_ms": 17.131636826498223,
+      "p90_ms": 29.0,
+      "p95_ms": 35.0,
+      "p99_ms": 51.0,
+      "error_ratio": 0.0,
+      "per_api": {
+        "POST /voucher-order/seckill/{id}": {
+          "qps": 1120.6919740425676,
+          "p99_ms": 37.0,
+          "error_ratio": 0.0
+        },
+        "GET /shop/{id}": {
+          "qps": 15656.211232187761,
+          "p99_ms": 45.0,
+          "error_ratio": 0.0
+        },
+        "GET /blog/hot": {
+          "qps": 3362.246012672056,
+          "p99_ms": 59.0,
+          "error_ratio": 0.0
+        },
+        "GET /blog/of/follow": {
+          "qps": 2241.7647058823527,
+          "p99_ms": 74.0,
+          "error_ratio": 0.0
+        }
+      },
+      "threads": 400,
+      "verdict": "ok"
+    }
+  ]
+}

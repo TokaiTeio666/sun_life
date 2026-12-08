@@ -58,3 +58,7 @@ perf/baseline/results/drill-*.jtl
 perf/baseline/results/drill-*.log
 perf/baseline/results/drill-*-report/
 perf/baseline/results/drill-log.txt
+# 压测运行日志：summary.md / results.json / component.md 与指标 CSV 入库，原始日志不入库
+perf/baseline/results/go-baseline-*.log
+perf/baseline/results/stack-up.log
+perf/baseline/results/sek.json
