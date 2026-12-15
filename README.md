@@ -1,11 +1,12 @@
 # sun_life（黑马点评 · Go 微服务 + Kafka 秒杀改造版）
 
-> 基于黑马程序员课程项目 **hm-dianping** 二次开发。后端已用 **Go 重写并按热点拆成 4 个微服务**（user / shop / blog / seckill），
+> 基于黑马程序员课程项目 **hm-dianping** 二次开发。后端已用 **Go 重写并按热点拆成 5 个微服务**（user / shop / blog / seckill / im），
 > nginx 做 API 网关；秒杀链路从 Redis Stream 升级为 **Kafka 异步下单**（`acks=all` + 手动提交位点 + 批量落库 + 重试 / 死信）；
-> 补齐**多级缓存、布隆过滤器、TTL 抖动、点赞 BitMap、UV HyperLogLog、Feed 推拉结合**，以及**存储层高可用、监控告警、链路追踪与 CI**。
+> 补齐**多级缓存、布隆过滤器、TTL 抖动、点赞 BitMap、UV HyperLogLog、Feed 推拉结合**，
+> 以及 **WebSocket 私信 + Redis Pub/Sub 跨副本投递**、**存储层高可用、监控告警、链路追踪与 CI**。
 > 本项目用于学习与简历展示，**非独立自研项目**，改造与新增部分为本人独立完成。
 >
-> 接口、Redis key、Kafka 消息、表结构与原版一致，前端页面与压测脚本无需修改。原 Spring Boot 源码已删除，可在 git 历史中查看。
+> 原有接口、Redis key、Kafka 消息、表结构与原版一致；新增的私信功能有自己的表与接口（[docs/im.md](docs/im.md)）。前端页面与压测脚本无需修改。原 Spring Boot 源码已删除，可在 git 历史中查看。
 
 **文档导航**：[Go 服务说明](hmdp-go/README.md) · [接口文档](docs/api/README.md) · [全部文档索引](docs/README.md) · [生产差距评估](docs/production-gap.md)
 
@@ -13,14 +14,14 @@
 
 ## 一、项目定位
 
-本地生活服务平台后端（类大众点评/美团），围绕 **店铺缓存、秒杀、关注 Feed 流、附近商铺、签到、点赞** 等核心业务，
-重点解决高并发场景下的**缓存一致性**与**秒杀下单可靠性**，并在此基础上做了容量评估、故障演练与生产化补齐。
+本地生活服务平台后端（类大众点评/美团），围绕 **店铺缓存、秒杀、关注 Feed 流、附近商铺、签到、点赞、站内私信** 等核心业务，
+重点解决高并发场景下的**缓存一致性**、**秒杀下单可靠性**与**多副本实时通讯**，并在此基础上做了容量评估、故障演练与生产化补齐。
 
 | 关注点 | 说明 |
 | --- | --- |
-| 业务形态 | 商户 / 优惠券 / 笔记 / 关注 / 签到 / 秒杀 |
-| 并发难点 | 秒杀瞬时流量、缓存穿透/击穿/雪崩、Feed 流分页、超卖与重复下单 |
-| 改造重点 | Kafka 异步下单；按流量特征拆分微服务；多级缓存；存储层高可用与可观测性 |
+| 业务形态 | 商户 / 优惠券 / 笔记 / 关注 / 签到 / 秒杀 / 私信 |
+| 并发难点 | 秒杀瞬时流量、缓存穿透/击穿/雪崩、Feed 流分页、超卖与重复下单、跨副本消息投递 |
+| 改造重点 | Kafka 异步下单；按流量特征拆分微服务；多级缓存；WebSocket + Pub/Sub 分布式通讯；存储层高可用与可观测性 |
 
 ---
 
@@ -28,8 +29,9 @@
 
 | 分类 | 技术 | 用途 |
 | --- | --- | --- |
-| 语言 / 框架 | Go 1.23，标准库 `net/http`（1.22+ 路由模式） | 4 个无状态微服务，可各自多副本 |
-| 网关 | nginx | 前端静态页 + 按路径前缀路由到各服务、副本间负载均衡、秒杀接口按 IP 限流（20r/s） |
+| 语言 / 框架 | Go 1.23，标准库 `net/http`（1.22+ 路由模式） | 5 个微服务，可各自多副本（私信连接不依赖会话粘滞） |
+| 实时通讯 | 标准库 WebSocket（`pkg/wsx`）+ Redis Pub/Sub | 站内私信实时推送；跨副本广播，不依赖会话粘滞 |
+| 网关 | nginx | 前端静态页 + 按路径前缀路由到各服务、副本间负载均衡、秒杀接口按 IP 限流（20r/s）、WebSocket Upgrade |
 | 数据库 | PostgreSQL 16 + pgx v5 | 业务数据（2026-11 由 MySQL 8 迁移）；高可用模式下主从自动切换 |
 | 缓存 | Redis 7 + go-redis v9 | 缓存、布隆过滤器、BitMap、HyperLogLog、GEO、ZSet Feed、库存与 Lua 扣减；高可用模式下哨兵 |
 | 本地缓存 | golang-lru + Redis Pub/Sub 失效广播 | 登录态、店铺详情、热门笔记、售罄标记的进程内一级缓存 |
@@ -48,13 +50,16 @@ flowchart LR
     GW -->|/shop/** /shop-type/**| S[shop-service :8092]
     GW -->|/blog/** /follow/** /upload/**| B[blog-service :8093]
     GW -->|/voucher/** /voucher-order/**| K[seckill-service :8094]
+    GW -->|/im/** 含 /im/ws| I[im-service :8095]
     B -->|GET /internal/users 批量查作者| U
+    I -->|GET /internal/users 补昵称头像| U
     B -- blog.published --> MQ[(Kafka)]
     MQ -- Feed 分发 --> B
     K -- seckill.orders --> MQ
     MQ -- 批量落库 / DLT --> K
-    U & S & B & K --> R[(Redis)]
-    U & S & B & K --> PG[(PostgreSQL)]
+    I -- 私信实时广播 --> R
+    U & S & B & K & I --> R[(Redis)]
+    U & S & B & K & I --> PG[(PostgreSQL)]
 ```
 
 | 服务 | 热点 | 关键实现 |
@@ -63,9 +68,11 @@ flowchart LR
 | **shop-service** | 首页 / 详情页读流量 | 本地缓存 → 布隆过滤器 → Redis 互斥重建 → DB 并发闸；GEO 附近商铺；更新时广播失效 |
 | **blog-service** | 笔记列表、点赞、关注 Feed | 点赞 Lua + 异步批量回写；Feed 推拉结合（大 V 发件箱）+ Kafka 分发；UV HyperLogLog；图片上传 |
 | **seckill-service** | 秒杀瞬时写流量 | Lua 原子扣减 + 售罄本地标记；本地发号；Kafka 异步下单；超时关单 |
+| **im-service** | 长连接与实时消息 | WebSocket 连接表 + Redis Pub/Sub 跨副本投递；私信会话未读 + 500 人群、水位已读与已读名单；`clientMsgId` 幂等 |
 
 **拆分原则**：按流量特征与数据归属拆，而不是按 Controller 拆。秒杀独立后可单独扩容、单独限流，打满时浏览类接口不受影响；
 笔记 / 关注 / Feed 共用 tb_follow 与点赞数据，拆开反而要跨服务事务，所以放在一起。
+私信是长连接型负载（连接数、心跳、广播），与 HTTP 短请求的扩缩容特征不同，单独成服务后可以按连接数独立扩容。
 登录态不走 RPC：各服务共用 `pkg/web/auth.go` 中间件直接读 Redis，带 15s 本地缓存，退出登录经 Pub/Sub 广播失效。
 细节见 [hmdp-go/README.md](hmdp-go/README.md)。
 
@@ -160,6 +167,35 @@ sequenceDiagram
 - **附近商铺**：Redis GEO 按距离检索；**签到**：BitMap 按月聚合；
 - **分布式锁**：`SET NX` + 续期 + Lua 校验持有者释放（`pkg/redislock`）；`perf/lock-failover-demo.ps1` 复现「主从切换后锁丢失」，
   所以关键路径以「Redis 锁 + 数据库唯一约束」双层兜底。
+
+### 4.6 站内私信与群聊：WebSocket + Redis Pub/Sub 分布式通讯
+
+补上前端底部导航原本空着的「消息」入口：私信、500 人群聊、会话列表、历史消息、未读角标、多端已读同步与群消息已读状态。
+
+| 问题 | 方案 |
+| --- | --- |
+| 发送方和接收方连在不同副本 | 每个副本只持有本机 WebSocket 连接；消息落库后向 Redis 频道 `hmdp:im:deliver` 广播，所有副本收到后各自投递本地连接。**不需要会话粘滞** |
+| 接收方离线 | 消息与服务端未读数落 PostgreSQL，重连 / 拉历史即补齐；实时推送只是「尽力而为」 |
+| 网络重试导致重复 | 客户端带 `clientMsgId`，`(from_id, client_msg_id)` 唯一索引 + `ON CONFLICT DO NOTHING`，重复提交返回原消息 |
+| 同一账号多端 | 每个连接各收一份；一端标记已读时广播给同账号其他设备 |
+| 慢客户端拖住广播 | 每个连接一个 64 条发送队列 + 独立写协程，队列满主动断开 |
+| 会话列表查询 | `tb_im_conversation` 每个用户一份（最近消息 + 未读数），发消息时与消息同事务更新，列表查询不扫消息表 |
+| 心跳与网关 | 服务端 30s ping，90s 无帧断开；nginx 对 `/im/ws` 保留 Upgrade 头、读超时放宽到 1h |
+
+**500 人群聊与已读状态**（2026-12-16 落地，方案见 [plan/im-group-plan.md](plan/im-group-plan.md)）：
+
+| 问题 | 方案 |
+| --- | --- |
+| 群成员上限 | `member_count CHECK 0..500` + 成员变更事务锁群行；建群/批量加人超限整批拒绝，并发加人不会突破 500 |
+| 群消息存储 | 独立 `tb_im_group_message`，全局自增 id；发送只插 1 行，不写 500 个成员行、不更新群汇总热行 |
+| 群消息投递 | 发布 1 次到 `hmdp:im:group:deliver`（envelope 带活跃成员 userIds），各副本 `deliverMany` 只投本机连接；异步发布队列不阻塞 ACK |
+| 群已读模型 | 每成员每群一个 `last_read_message_id` 水位，不建「消息 × 成员」回执表；受众排除发送者与入群晚于该消息的成员 |
+| 已读展示 | 默认只在本人发送的消息上显示「未读 / N人已读 / 全部已读」，点开看已读/未读名单（仅发送者/群主/管理员） |
+| 实时已读更新 | 水位推进只同步同账号其他设备；发送者每 5 秒批量拉已读数量，不向全群广播读进度 |
+| 限流/可观测 | Redis Lua 令牌桶（Redis 故障降级本机）：单用户/单群发送、已读上报、回执查询限流；发送/广播/扇出/已读/成员漂移指标与告警 |
+
+WebSocket 服务端（握手 / 掩码 / 分片 / ping-pong / close）在 `pkg/wsx` 用标准库实现，不新增第三方依赖。
+协议、数据模型、投递语义与扩容方式见 [docs/im.md](docs/im.md)。
 
 ---
 
@@ -264,7 +300,7 @@ sequenceDiagram
 
 ### 5.7 Go 微服务 + PostgreSQL 本机基线（2026-12-08）
 
-当前代码（4 个 Go 服务 + PostgreSQL 16）在本机重测，口径与 5.5 相同：**压测机 = 被测机**，
+当前代码（当时的 4 个 Go 服务 + PostgreSQL 16；im-service 于 2026-12-14 新增，未参与本基线）在本机重测，口径与 5.5 相同：**压测机 = 被测机**，
 Docker Desktop（WSL2）16 vCPU / 20 GB，JMeter 在 Windows 宿主；数据量 10 万用户 / 1 万店铺 /
 5 万笔记 / 30 万关注 / 100 万订单（288 MB）。完整报告见
 [docs/capacity-baseline-go.md](docs/capacity-baseline-go.md)。
@@ -309,12 +345,12 @@ Docker Desktop（WSL2）16 vCPU / 20 GB，JMeter 在 Windows 宿主；数据量 
 前置：Docker Desktop（Windows/macOS）或 Docker Engine 20.10+ 与 compose 插件。Go 编译在镜像构建阶段完成，本机不需要 Go。
 
 ```bash
-# 构建 4 个服务镜像并启动 PostgreSQL / Redis / Kafka / 服务 / nginx
+# 构建 5 个服务镜像并启动 PostgreSQL / Redis / Kafka / 服务 / nginx
 deploy\start.bat           # Windows
 sh deploy/start.sh         # Linux / macOS
 
 docker compose -f deploy/docker-compose.yml ps     # 查看状态
-python hmdp-go/scripts/smoke_test.py               # 端到端冒烟（经网关 42 项）
+python hmdp-go/scripts/smoke_test.py               # 端到端冒烟（经网关 80+ 项）
 deploy\stop.bat            # 或 sh deploy/stop.sh；数据卷保留
 ```
 
@@ -394,7 +430,7 @@ jmeter -n -t perf/seckill-bench.jmx -JTHREADS=500 -JTOKEN_FILE=./token.txt -JSER
 sun_life/
 ├── hmdp-go/                 Go 微服务（一个 module）
 │   ├── pkg/                 公共库：配置、DB/Redis（含哨兵 / 多主机）、本地缓存与失效广播、分布式锁、Kafka、HTTP 层、指标、追踪
-│   ├── services/            user / shop / blog / seckill 四个服务，migrate 迁移任务
+│   ├── services/            user / shop / blog / seckill / im 五个服务，migrate 迁移任务
 │   ├── migrations/          goose 迁移（基线建表）与 seed/demo.sql 演示数据
 │   └── scripts/             smoke_test.py（端到端冒烟）、check_rules.py（告警规则与指标一致性）
 ├── deploy/
@@ -415,12 +451,14 @@ sun_life/
 
 ## 八、已知限制与后续规划
 
-- [x] Docker 一键启动；4 个服务可各自多副本，网关负载均衡与秒杀限流；
+- [x] Docker 一键启动；5 个服务可各自多副本，网关负载均衡与秒杀限流；
 - [x] 存储层高可用（Redis 哨兵、PG 主从自动切换、Kafka 3 broker），故障演练 0 丢单；
 - [x] 监控告警、链路追踪、CI（静态检查 + 单测 + 端到端冒烟 + 规则校验）；
 - [x] Go + PostgreSQL 版本的本机容量基线已重测（见 5.7 与 [docs/capacity-baseline-go.md](docs/capacity-baseline-go.md)）；分机扩展效率仍未实测；
 - [x] 秒杀 outbox 与库存对账（崩溃 / Kafka 不可用 / 漂移演练 0 静默丢单）、goose schema 迁移、PG PITR 备份（演练 RTO 4.6s）；
 - [x] 日志聚合（Loki，按 traceId 串起请求与异步落库）、Alertmanager 分级告警到 IM + runbook、blog → user 熔断降级；
+- [x] 站内私信与 500 人群聊（WebSocket + Redis Pub/Sub 跨副本投递、离线消息与未读数、`clientMsgId` 幂等；群消息水位已读、已读人数与名单、群管理、限流与告警，见 [docs/im.md](docs/im.md) 与 [plan/im-group-plan.md](plan/im-group-plan.md)）；
+- [ ] 私信暂无好友关系 / 黑名单与内容审核；实时投递为尽力而为（消息本身以数据库为准）；
 - [ ] HA 编排的 PG 主从尚未接入 WAL-G 归档（见 [docs/backup-restore.md](docs/backup-restore.md)）；
 - [ ] PG 仲裁为单点脚本，生产应换 Patroni + etcd 或云数据库；
 - [ ] 支付、短信为模拟实现；应用层全局限流未接入（已有网关限流与 DB 并发闸）；

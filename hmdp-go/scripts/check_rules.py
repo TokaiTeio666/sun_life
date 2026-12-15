@@ -29,7 +29,8 @@ DASHBOARDS_DIR = ROOT / "deploy/monitoring/grafana/dashboards"
 COMPOSE_FILE = ROOT / "deploy/docker-compose.yml"
 
 # compose 服务名 → 管理端口（与 deploy/docker-compose.yml 的 MGMT_ADDR 一致）
-SERVICES = {"user-service": 9091, "shop-service": 9092, "blog-service": 9093, "seckill-service": 9094}
+SERVICES = {"user-service": 9091, "shop-service": 9092, "blog-service": 9093, "seckill-service": 9094,
+            "im-service": 9095}
 
 APP_METRIC = re.compile(r"\b((?:hmdp|http_server|go|process|jvm|hikaricp|tomcat|lettuce|cache)_[a-zA-Z0-9_]+)\b")
 
@@ -116,7 +117,7 @@ def fetch_urls(urls):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--url", action="append", help="指标抓取地址，可重复；不给则通过 docker compose exec 抓取 4 个服务")
+    ap.add_argument("--url", action="append", help="指标抓取地址，可重复；不给则通过 docker compose exec 抓取 5 个服务")
     args = ap.parse_args()
 
     refs = referenced_metrics()

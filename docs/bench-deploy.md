@@ -8,7 +8,7 @@
 | 机器 | 规格 | 运行的服务 |
 | --- | --- | --- |
 | 压测机 | 8 核 16 G | JMeter、`baseline.py`、造数与重置脚本 |
-| 应用机 | 16 核 32 G | 4 个 Go 服务各 N 副本、nginx 网关、Prometheus、Grafana、三个 exporter、cAdvisor |
+| 应用机 | 16 核 32 G | 5 个 Go 服务各 N 副本、nginx 网关、Prometheus、Grafana、三个 exporter、cAdvisor |
 | PostgreSQL 机 | 8 核 16 G，SSD 云盘 200 G 以上 | postgres |
 | 中间件机 | 8 核 16 G，SSD 云盘 | redis、kafka |
 
@@ -51,7 +51,7 @@
 
 | 变量 | 默认 | 作用 |
 | --- | --- | --- |
-| `APP_PG_ADDR` / `APP_REDIS_HOST` / `APP_REDIS_PORT` / `APP_KAFKA_BOOTSTRAP` | `postgres:5432` / `redis` / `6379` / `kafka:9092` | 4 个服务和 exporter 连接的中间件地址 |
+| `APP_PG_ADDR` / `APP_REDIS_HOST` / `APP_REDIS_PORT` / `APP_KAFKA_BOOTSTRAP` | `postgres:5432` / `redis` / `6379` / `kafka:9092` | 5 个服务和 exporter 连接的中间件地址 |
 | `KAFKA_EXTERNAL_HOST` / `KAFKA_EXTERNAL_PORT` | `localhost` / `9094` | Kafka 给 compose 网络外的客户端用的对外地址 |
 | `PG_MAX_CONNECTIONS` / `PG_SHARED_BUFFERS` / `PG_EFFECTIVE_CACHE_SIZE` / `PG_MAX_WAL_SIZE` | `100` / `128MB` / `4GB` / `1GB` | PostgreSQL 容量参数（`POSTGRES_PASSWORD` 为密码，宿主端口 `PG_PORT` 默认 5433） |
 | `APP_CPUS` | `2` | 每个服务副本的 CPU 上限（只在 `docker-compose.bench-app.yml` 里生效） |
@@ -110,10 +110,10 @@ python3 perf/baseline/seed_data.py --tokens 5000
 bash perf/baseline/component-bench.sh redis pg kafka
 ```
 
-造数后**在应用机上重启 4 个服务**，让布隆过滤器重新预热：
+造数后**在应用机上重启 5 个服务**，让布隆过滤器重新预热：
 
 ```bash
-docker compose $BENCH restart shop-service user-service blog-service seckill-service frontend
+docker compose $BENCH restart shop-service user-service blog-service seckill-service im-service frontend
 ```
 
 然后回到压测机：
@@ -132,13 +132,13 @@ python3 perf/baseline/baseline.py scale --jmx perf/mixed-bench.jmx --host 10.0.0
 应用机上调副本数：
 
 ```bash
-docker compose $BENCH up -d --no-build --no-recreate --scale user-service=4 --scale shop-service=4 --scale blog-service=4 --scale seckill-service=4 && docker compose $BENCH restart frontend
+docker compose $BENCH up -d --no-build --no-recreate --scale user-service=4 --scale shop-service=4 --scale blog-service=4 --scale seckill-service=4 --scale im-service=4 && docker compose $BENCH restart frontend
 ```
 
 副本数 × `DB_POOL_MAX` 要明显小于 `PG_MAX_CONNECTIONS`（PG 每个连接一个后端进程，连接多了内存和调度开销都上来）。
-注意 `--replicas N` 会把**默认 4 个服务各自**扩到 N：示例 4 副本/服务 = 4 × 4 × 30 = 480，上限 500 已经接近；
-要扩到 6 副本/服务，先把 `DB_POOL_MAX` 降到 20（4 × 6 × 20 = 480）或调大 `PG_MAX_CONNECTIONS`。
-同一份 CPU 预算也要按 4 个服务算：4 × 4 副本 × `APP_CPUS=2` = 32 核，超过示例应用机的 16 核；
+注意 `--replicas N` 会把**默认 5 个服务各自**扩到 N：示例 3 副本/服务 = 5 × 3 × 30 = 450，上限 500 已经接近；
+要扩到 6 副本/服务，先把 `DB_POOL_MAX` 降到 16（5 × 6 × 16 = 480）或调大 `PG_MAX_CONNECTIONS`。
+同一份 CPU 预算也要按 5 个服务算：5 × 4 副本 × `APP_CPUS=2` = 40 核，超过示例应用机的 16 核；
 做扩展效率时把 `APP_CPUS` 降到 1，或用 `--services shop-service` 只扩被测接口对应的服务。
 
 ## 预算有限：两台机器
@@ -166,7 +166,7 @@ cp deploy/bench.local.env.example deploy/bench.local.env
 docker compose --env-file deploy/bench.local.env \
   -f deploy/docker-compose.yml -f deploy/docker-compose.monitoring.yml --profile resources up -d --build
 
-# 3. 1/10 规模造数（约 150–300 MB，几十秒），然后重启 4 个服务让布隆过滤器预热
+# 3. 1/10 规模造数（约 150–300 MB，几十秒），然后重启 5 个服务让布隆过滤器预热
 python perf/baseline/seed_data.py --users 100000 --shops 10000 --orders 1000000 \
     --feed-users 10000
 docker compose --env-file deploy/bench.local.env -f deploy/docker-compose.yml \

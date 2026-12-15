@@ -39,10 +39,23 @@ func BadRequest(format string, args ...any) error {
 type Router struct {
 	Mux  *http.ServeMux
 	auth *Auth
+	raw  []rawRoute
+}
+
+type rawRoute struct {
+	pattern string
+	handler http.Handler
 }
 
 func NewRouter(auth *Auth) *Router {
 	return &Router{Mux: http.NewServeMux(), auth: auth}
+}
+
+// Raw 注册不经过通用中间件链的处理器，目前只给 WebSocket 用：
+// 握手需要 Hijack（指标 / 追踪包装器可能不支持），而且长连接的存活时间不是 HTTP 请求耗时，
+// 放进 http_server_requests_seconds 会污染 P99。处理器自己负责鉴权与日志。
+func (rt *Router) Raw(pattern string, h http.Handler) {
+	rt.raw = append(rt.raw, rawRoute{pattern: pattern, handler: h})
 }
 
 // Public 无需登录的接口（Java 版 MvcConfig 的 excludePathPatterns）。
@@ -62,7 +75,17 @@ func (rt *Router) Handler(app string) http.Handler {
 	if rt.auth != nil {
 		h = rt.auth.Middleware(h)
 	}
-	return Recover(otelhttp.NewHandler(Metrics(app, h), app))
+	h = Recover(otelhttp.NewHandler(Metrics(app, h), app))
+	if len(rt.raw) == 0 {
+		return h
+	}
+	// 把 raw 路由放在中间件链外面：ServeMux 按最长前缀匹配，/im/ws 命中 raw，其余落到 h。
+	top := http.NewServeMux()
+	for _, rr := range rt.raw {
+		top.Handle(rr.pattern, Recover(rr.handler))
+	}
+	top.Handle("/", h)
+	return top
 }
 
 func adapt(h Handler) http.Handler {
@@ -220,6 +243,19 @@ func QueryInt(r *http.Request, name string, def int) (int, error) {
 		return def, nil
 	}
 	v, err := strconv.Atoi(s)
+	if err != nil {
+		return 0, BadRequest("参数 %s 格式错误", name)
+	}
+	return v, nil
+}
+
+// QueryInt64 读取整数查询参数，缺省时返回 def。
+func QueryInt64(r *http.Request, name string, def int64) (int64, error) {
+	s := r.URL.Query().Get(name)
+	if s == "" {
+		return def, nil
+	}
+	v, err := strconv.ParseInt(s, 10, 64)
 	if err != nil {
 		return 0, BadRequest("参数 %s 格式错误", name)
 	}

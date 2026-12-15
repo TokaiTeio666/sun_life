@@ -24,8 +24,8 @@ python deploy/ha/failover_drill.py
 
 ```mermaid
 flowchart LR
-    subgraph App[4 个 Go 微服务（各自多副本）]
-        A[user / shop / blog / seckill]
+    subgraph App[5 个 Go 微服务（各自多副本）]
+        A[user / shop / blog / seckill / im]
     end
     subgraph Redis
         S1[sentinel-1] & S2[sentinel-2] & S3[sentinel-3]

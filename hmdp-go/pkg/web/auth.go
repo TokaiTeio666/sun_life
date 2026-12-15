@@ -39,6 +39,19 @@ func (a *Auth) EvictToken(ctx context.Context, token string) {
 	a.cache.Evict(ctx, token, token)
 }
 
+// Lookup 按 token 解析登录用户，未登录返回 nil。
+// WebSocket 握手无法设置请求头（浏览器 WebSocket API 限制），所以在 query 参数里带 token，
+// 由处理器自己调用本方法鉴权。
+func (a *Auth) Lookup(ctx context.Context, token string) *common.UserDTO {
+	if token == "" {
+		return nil
+	}
+	if u, ok := a.cache.Get(token); ok {
+		return &u
+	}
+	return a.load(ctx, token)
+}
+
 func (a *Auth) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		token := r.Header.Get("authorization")

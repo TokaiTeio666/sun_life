@@ -10,7 +10,7 @@ x-go-env: &go-env
   PG_DSN: "postgres://postgres:${POSTGRES_PASSWORD:-123456}@${APP_PG_ADDR:-postgres:5432}/hmdp?sslmode=disable"
   REDIS_ADDR: "${APP_REDIS_HOST:-redis}:${APP_REDIS_PORT:-6379}"
   KAFKA_BROKERS: "${APP_KAFKA_BOOTSTRAP:-kafka:9092}"
-  # 每个服务副本的 DB 连接上限：4 个服务 × 副本数 × 该值需小于 PostgreSQL max_connections
+  # 每个服务副本的 DB 连接上限：5 个服务 × 副本数 × 该值需小于 PostgreSQL max_connections
   DB_POOL_MAX: "${DB_POOL_MAX:-20}"
   # 登录态本地短缓存秒数；0 = 关闭
   LOGIN_LOCAL_CACHE_SECONDS: "${LOGIN_LOCAL_CACHE_SECONDS:-15}"
@@ -137,13 +137,14 @@ services:
     depends_on:
       postgres: { condition: service_healthy }
 
-  # ---------- 应用：4 个 Go 微服务（hmdp-go/） ----------
+  # ---------- 应用：5 个 Go 微服务（hmdp-go/） ----------
   # 无状态、可各自水平扩展，例如只扩秒杀：docker compose -f deploy/docker-compose.yml up -d --scale seckill-service=3
   # 不设 container_name、不映射宿主端口，统一由 gateway(nginx) 按路径前缀路由并负载均衡
   #   user-service    :8091  /user/**                      登录、用户信息、签到
   #   shop-service    :8092  /shop/**、/shop-type/**        商铺详情（多级缓存 + 布隆）、附近商铺、类型
   #   blog-service    :8093  /blog/**、/follow/**、/upload/** 笔记、点赞、关注、Feed、图片上传
   #   seckill-service :8094  /voucher/**、/voucher-order/**  优惠券、秒杀下单、订单
+  #   im-service      :8095  /im/**（含 /im/ws）             站内私信：WebSocket + 离线消息 + 跨副本投递
   # 管理端口 909x（/actuator/prometheus、/actuator/health）只在容器网络内供 Prometheus 抓取
   user-service:
     <<: *go-service
@@ -214,6 +215,40 @@ services:
       kafka: { condition: service_healthy }
       user-service: { condition: service_healthy }
 
+  # 站内私信：HTTP 发消息 / 会话 / 历史，WebSocket 实时（/im/ws）。
+  # 多副本时不需要会话粘滞：消息落 PostgreSQL 后经 Redis Pub/Sub 广播，哪个副本持有接收方连接就由哪个副本投递。
+  im-service:
+    <<: *go-service
+    build:
+      context: ../hmdp-go
+      args: { SERVICE: im, GOPROXY: "${GOPROXY:-https://goproxy.cn,direct}" }
+    expose: ["8095", "9095"]
+    environment:
+      <<: *go-env
+      HTTP_ADDR: ":8095"
+      MGMT_ADDR: ":9095"
+      # 昵称头像走 user-service 内部接口；失败时用「用户{id}」占位，不影响会话列表
+      USER_SERVICE_URL: "http://user-service:8091"
+      IM_MAX_MESSAGE_LEN: "${IM_MAX_MESSAGE_LEN:-1000}"
+      IM_HISTORY_LIMIT: "${IM_HISTORY_LIMIT:-20}"
+      IM_CONVERSATION_LIMIT: "${IM_CONVERSATION_LIMIT:-50}"
+      # WebSocket 心跳：每 30s ping，90s 内没有任何帧（含 pong）就断开
+      IM_WS_PING_SECONDS: "${IM_WS_PING_SECONDS:-30}"
+      IM_WS_READ_TIMEOUT_SECONDS: "${IM_WS_READ_TIMEOUT_SECONDS:-90}"
+      IM_WS_MAX_MESSAGE_BYTES: "${IM_WS_MAX_MESSAGE_BYTES:-65536}"
+      # 实时投递开关：关闭后只落库，客户端靠轮询 / 重连拉取（演练时可用）
+      IM_REALTIME_ENABLED: "${IM_REALTIME_ENABLED:-true}"
+      # 群聊：成员上限必须与 DB CHECK(500) 一致；已读回执展示范围 own（仅本人消息）/ all
+      IM_GROUP_MAX_MEMBERS: "${IM_GROUP_MAX_MEMBERS:-500}"
+      IM_GROUP_READ_RECEIPT_VISIBILITY: "${IM_GROUP_READ_RECEIPT_VISIBILITY:-own}"
+    healthcheck:
+      <<: *go-health
+      test: ["CMD", "wget", "-qO-", "http://localhost:9095/actuator/health"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+      user-service: { condition: service_healthy }
+
   seckill-service:
     <<: *go-service
     build:
@@ -258,6 +293,7 @@ services:
       shop-service: { condition: service_healthy }
       blog-service: { condition: service_healthy }
       seckill-service: { condition: service_healthy }
+      im-service: { condition: service_healthy }
 
 volumes:
   postgres-data:

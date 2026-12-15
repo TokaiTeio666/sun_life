@@ -550,3 +550,35 @@ Prometheus 告警经 Alertmanager 按 P0 / P1 / P2 路由，再由 `im-webhook` 
 | 手动降级 | — | `SET config:degrade:blog-user 1` 并 `PUBLISH hmdp:local-cache:evict "degrade\|blog-user"`，所有副本立即停止调用 user-service；`DEL` 后同样广播恢复 |
 
 影响的接口：笔记详情 / 热门笔记 / 关注 Feed 中的作者信息、`/blog/likes/{id}` 点赞用户列表。
+
+## 9. 站内私信（2026-12-14，im-service）
+
+| 项 | 说明 |
+| --- | --- |
+| 新增服务 | `im-service`（:8095 / 管理 :9095），网关新增 `/im/**` 与 WebSocket 升级配置 |
+| 新增表 | `tb_im_message`（消息事实表）、`tb_im_conversation`（每个用户的会话视图与未读数），迁移 `00002_im.sql` |
+| 新增接口 | 发送 / 会话列表 / 历史消息 / 标记已读 / 未读总数 / `/im/ws`，见 [api/README.md](api/README.md) 与 [im.md](im.md) |
+| 前端 | 底部导航「消息」不再是空入口：`messages.html` 会话列表 + 聊天窗口 + 未读角标；笔记详情 / 他人主页加「私信」按钮 |
+| 实时投递 | 消息先落库，再经 Redis Pub/Sub 广播；各副本只投本机连接。**不需要 nginx 会话粘滞** |
+| 离线语义 | 实时推送尽力而为；接收方重连 / 拉历史即补齐，不会因为广播失败丢消息 |
+| 幂等 | 客户端 `clientMsgId` + `(from_id, client_msg_id)` 唯一索引；重复提交返回 `duplicate=true` 与原消息 |
+| 多端 | 同一账号多端在线时每个连接各收一份；一端标记已读会广播给其他设备 |
+| 可观测性 | `hmdp_im_ws_connections`、`hmdp_im_messages_total`、`hmdp_im_publish_errors_total`、`hmdp_im_realtime_frames_total`；新增 `ImRealtimePublishFailing` 告警与 [runbook/im.md](runbook/im.md) |
+
+## 10. 群聊（500 人）与群消息已读状态（2026-12-16，im-service）
+
+| 项 | 说明 |
+| --- | --- |
+| 新增迁移 | `hmdp-go/migrations/00003_im_group.sql`：`tb_im_group`、`tb_im_group_member`、`tb_im_group_message`；不改动 1:1 私信表 |
+| 群上限 | `member_count CHECK 0..500` + 成员变更事务锁群行；建群/批量加人超 500 整批拒绝；并发抢名额只成功到 500 |
+| 群消息 | 独立表 + 全局自增 id；发送只插 1 行，不写成员行、不更新群汇总热行；`clientMsgId` 保证同群同发送者幂等 |
+| 实时投递 | 新 Redis 频道 `hmdp:im:group:deliver`，envelope 带 groupId + 活跃成员 userIds + 帧；各副本 `deliverMany` 只投本机连接，无需会话粘滞；发布走有界异步队列，不阻塞 ACK |
+| 已读模型 | 每成员每群一个水位 `last_read_message_id`（不建消息×成员回执表）；受众排除发送者与入群晚于该消息的成员；游标只增不减并校验目标属于本群 |
+| 已读展示 | 默认只在自己发送的消息上显示「未读 / N人已读 / 全部已读」，点开查看已读/未读名单（仅发送者/群主/管理员）；`IM_GROUP_READ_RECEIPT_VISIBILITY=all` 可让所有消息返回数量 |
+| 实时已读 | 已读水位推进只向同账号其他设备推 `group_read`；发送者每 5 秒批量拉 `read-counts`（≤50 条），不向全群广播读进度 |
+| 未读/群列表 | 未读按水位有界扫描（每群最多 100 条，前端 99+）；群列表用 LATERAL 取最近消息；`/im/unread` 返回 `{total, private, group}`；`ready` 新增 `privateUnread/groupUnread/totalUnread`，保留 `unread`=私信未读 |
+| 成员变更 | 加人/退群/踢人/转让/解散先锁群行；入群/重新入群 `join_message_id=last_read_message_id=当前 MAX(id)`；软删保留审计；群主不可被踢、不可直接退群 |
+| 限流 | Redis Lua 令牌桶（Redis 不可用降级本机）：单用户 5/s、单用户单群 2/s、单群 50/s、已读上报 2/s（总计 10/s）、回执查询 10/s |
+| 前端 | `messages.html` 合并私信/群会话列表、建群、群聊、成员管理、已读人数与名单弹窗、防抖已读上报、重连 `afterId` 补齐 |
+| 可观测性 | 新增群指标（发送/广播/扇出/已读/查询/成员漂移）与 `ImGroupSendFailing`、`ImGroupSendP99High`、`ImGroupPublishFailing`、`ImGroupSlowClients`、`ImGroupReadUpdateErrors`、`ImGroupReadCountSlow`、`ImGroupUnreadSlow`、`ImGroupMemberDrift` 告警，见 [runbook/im.md](runbook/im.md) |
+| 语义边界 | 水位已读不支持跳读/取消已读；历史已读人数随 active 成员动态变化；系统消息不计未读/回执；不提供消息撤回/编辑/删除 |

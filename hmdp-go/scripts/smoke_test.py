@@ -1,4 +1,4 @@
-"""4 个 Go 微服务的端到端冒烟测试：全部经 nginx 网关调用，覆盖每个服务的主要链路与服务间调用。
+"""5 个 Go 微服务的端到端冒烟测试：全部经 nginx 网关调用，覆盖每个服务的主要链路与服务间调用（含 WebSocket 私信）。
 
 用法（需要 docker compose 已启动全套服务）：
     python hmdp-go/scripts/smoke_test.py --base http://localhost:8081 \
@@ -7,13 +7,18 @@
 只依赖标准库。验证码从 Redis 读取（模拟短信），点赞回写 / 库存结果从 PostgreSQL 核对。
 """
 import argparse
+import base64
 import datetime as dt
 import json
+import os
 import random
+import socket
+import struct
 import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -72,6 +77,86 @@ def login(phone):
     token = r["data"]
     _, me = call("GET", "/user/me", token)
     return token, me["data"]["id"]
+
+
+class WSClient:
+    """最小 WebSocket 客户端（标准库实现），只用于冒烟测试：握手 + 文本帧 + ping。"""
+
+    def __init__(self, base, token, timeout=5):
+        u = urllib.parse.urlsplit(base)
+        host = u.hostname
+        port = u.port or (443 if u.scheme == "https" else 80)
+        self.sock = socket.create_connection((host, port), timeout=timeout)
+        self.sock.settimeout(timeout)
+        self.f = self.sock.makefile("rb")
+        key = base64.b64encode(os.urandom(16)).decode()
+        path = "/im/ws?token=" + urllib.parse.quote(token)
+        req = (f"GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\n"
+               "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+               f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n")
+        self.sock.sendall(req.encode())
+        status = self.f.readline().decode()
+        if "101" not in status:
+            raise RuntimeError(f"WebSocket 握手失败: {status.strip()}")
+        while self.f.readline() not in (b"\r\n", b""):
+            pass
+
+    def send_text(self, obj):
+        payload = json.dumps(obj).encode()
+        n = len(payload)
+        head = bytearray([0x81])
+        if n <= 125:
+            head.append(0x80 | n)
+        elif n <= 0xFFFF:
+            head += bytes([0x80 | 126]) + struct.pack(">H", n)
+        else:
+            head += bytes([0x80 | 127]) + struct.pack(">Q", n)
+        mask = os.urandom(4)
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        self.sock.sendall(bytes(head) + mask + masked)
+
+    def _send_frame(self, opcode, payload=b""):
+        n = len(payload)
+        head = bytearray([0x80 | opcode])
+        if n <= 125:
+            head.append(0x80 | n)
+        else:
+            head += bytes([0x80 | 126]) + struct.pack(">H", n)
+        mask = os.urandom(4)
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        self.sock.sendall(bytes(head) + mask + masked)
+
+    def recv_json(self):
+        while True:
+            h = self.f.read(2)
+            if len(h) < 2:
+                raise RuntimeError("WebSocket 已断开")
+            opcode = h[0] & 0x0F
+            n = h[1] & 0x7F
+            if n == 126:
+                n = struct.unpack(">H", self.f.read(2))[0]
+            elif n == 127:
+                n = struct.unpack(">Q", self.f.read(8))[0]
+            if h[1] & 0x80:
+                mask = self.f.read(4)
+            else:
+                mask = None
+            payload = self.f.read(n)
+            if mask:
+                payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+            if opcode == 0x9:  # ping → pong
+                self._send_frame(0xA, payload)
+                continue
+            if opcode == 0x8:  # close
+                raise RuntimeError("WebSocket 被服务端关闭")
+            if opcode == 0x1:
+                return json.loads(payload.decode())
+
+    def close(self):
+        try:
+            self.f.close()
+        finally:
+            self.sock.close()
 
 
 def main():
@@ -162,6 +247,196 @@ def main():
     check("上传图片", r["success"] and r["data"].startswith("/blogs/"), r)
     _, r2 = call("GET", f"/upload/blog/delete?name={r['data']}", t1)
     check("删除图片", r2["success"], r2)
+
+    print("== im-service（私信 + WebSocket）")
+    ws2 = WSClient(args.base, t2)
+    try:
+        ready = ws2.recv_json()
+        check("WebSocket 连接就绪", ready.get("type") == "ready" and ready.get("userId") == u2, ready)
+        cid = "smoke-" + uuid.uuid4().hex
+        _, r = call("POST", "/im/messages", t1,
+                    body={"toUserId": u2, "content": "冒烟私信", "clientMsgId": cid})
+        check("发送私信", r["success"] and r["data"]["message"]["toId"] == u2, r)
+        msg_id = r["data"]["message"]["id"]
+        _, dup = call("POST", "/im/messages", t1,
+                      body={"toUserId": u2, "content": "冒烟私信", "clientMsgId": cid})
+        check("clientMsgId 幂等（重复提交不重复落库）",
+              dup["success"] and dup["data"]["duplicate"] is True and dup["data"]["message"]["id"] == msg_id, dup)
+        check("DB 只有一条消息", sql(
+            f"SELECT count(*) FROM tb_im_message WHERE from_id = {u1} AND to_id = {u2} AND client_msg_id = '{cid}'") == "1")
+        frame = ws2.recv_json()
+        check("接收方 WebSocket 实时收到（Redis Pub/Sub 投递）",
+              frame.get("type") == "message" and frame["message"]["id"] == msg_id, frame)
+        _, r = call("GET", "/im/conversations", t2)
+        convs = r.get("data") or []
+        conv = next((c for c in convs if c["peer"]["id"] == u1), None)
+        check("会话列表：对方昵称 + 最近消息 + 未读数",
+              conv is not None and conv["peer"].get("nickName") and conv["lastContent"] == "冒烟私信"
+              and conv["unread"] >= 1, convs)
+        _, r = call("GET", f"/im/messages?peerId={u1}", t2)
+        check("历史消息", any(m["id"] == msg_id for m in (r.get("data") or {}).get("list") or []), r)
+        _, r = call("GET", "/im/unread", t2)
+        check("未读总数", (r.get("data") or {}).get("total", 0) >= 1, r)
+        _, r = call("POST", f"/im/conversations/{u1}/read", t2)
+        _, r = call("GET", "/im/unread", t2)
+        check("标记已读后未读清零", r["success"] and r["data"]["total"] == 0, r)
+        _, r = call("POST", "/im/messages", t1, body={"toUserId": u1, "content": "x"})
+        check("不能给自己发私信", not r["success"], r)
+        _, r = call("POST", "/im/messages", t1, body={"toUserId": u2, "content": "   "})
+        check("空消息被拒绝", not r["success"], r)
+        cid2 = "smoke-" + uuid.uuid4().hex
+        ws2.send_text({"type": "send", "toUserId": u1, "content": "WebSocket 回复", "clientMsgId": cid2})
+        # 之前标记已读的广播（type=read）可能先到，跳过非 ack 帧
+        ack = ws2.recv_json()
+        while ack.get("type") != "ack":
+            ack = ws2.recv_json()
+        check("WebSocket 发送并收到 ack",
+              ack.get("message", {}).get("toId") == u1, ack)
+        _, r = call("GET", f"/im/messages?peerId={u2}", t1)
+        check("WebSocket 发出的消息已落库",
+              any(m["content"] == "WebSocket 回复" for m in (r.get("data") or {}).get("list") or []), r)
+    finally:
+        ws2.close()
+
+    print("== im-service（500 人群 + 群已读）")
+    group_name = "冒烟群-" + uuid.uuid4().hex[:6]
+    _, r = call("POST", "/im/groups", t1, body={"name": group_name, "memberIds": [u2, u2, 0]})
+    check("建群（自动去重并包含群主）",
+          r["success"] and r["data"]["id"] > 0 and r["data"]["memberCount"] == 2
+          and r["data"]["ownerId"] == u1 and r["data"]["myRole"] == "owner", r)
+    gid = r["data"]["id"]
+    check("DB 成员行正确", sql(
+        f"SELECT count(*) FROM tb_im_group_member WHERE group_id = {gid} AND status = 1") == "2"
+        and sql(f"SELECT owner_id FROM tb_im_group WHERE id = {gid}") == str(u1))
+
+    _, r = call("POST", "/im/groups", t1,
+                body={"name": group_name + "-上限", "memberIds": list(range(200001, 200501))})
+    check("建群超过 500 人（创建者 + 500 成员 = 501）被拒绝", not r["success"], r)
+    _, r = call("POST", f"/im/groups/{gid}/members", t1, body={"userIds": list(range(200001, 200500))})
+    check("批量加人超过 500 上限整批拒绝且不落库", not r["success"] and sql(
+        f"SELECT count(*) FROM tb_im_group_member WHERE group_id = {gid}") == "2", r)
+
+    cid1 = "smoke-g-" + uuid.uuid4().hex
+    _, g1 = call("POST", f"/im/groups/{gid}/messages", t1, body={"content": "群消息1", "clientMsgId": cid1})
+    check("发送群消息", g1["success"] and g1["data"]["message"]["groupId"] == gid
+          and g1["data"]["message"]["fromId"] == u1, g1)
+    msg1_id = g1["data"]["message"]["id"]
+    _, dup = call("POST", f"/im/groups/{gid}/messages", t1, body={"content": "群消息1", "clientMsgId": cid1})
+    check("群消息 clientMsgId 幂等", dup["success"] and dup["data"]["duplicate"] is True
+          and dup["data"]["message"]["id"] == msg1_id, dup)
+    check("DB 群消息只有一条", sql(
+        f"SELECT count(*) FROM tb_im_group_message WHERE group_id = {gid} AND client_msg_id = '{cid1}'") == "1")
+
+    ws_g2 = WSClient(args.base, t2)
+    try:
+        ready = ws_g2.recv_json()
+        check("群成员 WS ready 带 groupUnread",
+              ready.get("type") == "ready" and ready.get("userId") == u2 and ready.get("groupUnread", 0) >= 1, ready)
+        _, g2 = call("POST", f"/im/groups/{gid}/messages", t1,
+                     body={"content": "群消息2", "clientMsgId": "smoke-g-" + uuid.uuid4().hex})
+        msg2_id = g2["data"]["message"]["id"]
+        frame = ws_g2.recv_json()
+        while frame.get("type") != "group_message":
+            frame = ws_g2.recv_json()
+        check("群成员 WS 实时收到 group_message",
+              frame["message"]["id"] == msg2_id and frame["message"]["groupId"] == gid, frame)
+
+        _, r = call("GET", "/im/groups", t2)
+        gl = next((g for g in (r.get("data") or []) if g["id"] == gid), None)
+        check("群列表：最近消息 + 未读", gl is not None and gl["lastContent"] == "群消息2" and gl["unread"] >= 2, gl)
+        _, r = call("GET", f"/im/groups/{gid}/messages", t2)
+        msgs = r["data"]["list"]
+        check("群历史含两条消息且非发送者不附回执",
+              [m["id"] for m in msgs[-2:]] == [msg1_id, msg2_id] and "readCount" not in msgs[-1], r)
+        _, r = call("GET", f"/im/groups/{gid}/messages", t1)
+        own_msg = next(m for m in r["data"]["list"] if m["id"] == msg2_id)
+        check("发送者历史消息初始 readCount=0 / audienceCount=1",
+              own_msg.get("readCount") == 0 and own_msg.get("audienceCount") == 1, own_msg)
+
+        _, r = call("POST", f"/im/groups/{gid}/read", t2, body={"lastReadMessageId": msg2_id})
+        check("成员标记群已读", r["success"] and r["data"]["advanced"] is True
+              and r["data"]["lastReadMessageId"] == msg2_id, r)
+        frame = ws_g2.recv_json()
+        while frame.get("type") != "group_read":
+            frame = ws_g2.recv_json()
+        check("同账号其他设备收到 group_read 同步",
+              frame.get("userId") == u2 and frame.get("lastReadMessageId") == msg2_id, frame)
+        _, r = call("GET", "/im/unread", t2)
+        check("群未读清零，/im/unread 返回 total/private/group",
+              r["data"]["group"] == 0 and r["data"]["total"] == r["data"]["private"], r)
+        _, r = call("GET", f"/im/groups/{gid}/messages", t1)
+        own_msg = next(m for m in r["data"]["list"] if m["id"] == msg2_id)
+        check("已读后 readCount=1", own_msg.get("readCount") == 1 and own_msg.get("audienceCount") == 1, own_msg)
+
+        _, r = call("POST", f"/im/groups/{gid}/read-counts", t1, body={"messageIds": [msg1_id, msg2_id]})
+        counts = {x["messageId"]: x for x in (r.get("data") or [])}
+        check("批量已读数量接口", counts.get(msg2_id, {}).get("readCount") == 1
+              and counts.get(msg2_id, {}).get("audienceCount") == 1, r)
+        _, r = call("POST", f"/im/groups/{gid}/read", t2, body={"lastReadMessageId": msg1_id})
+        check("已读游标单调不回退", r["success"] and r["data"]["advanced"] is False
+              and r["data"]["lastReadMessageId"] == msg2_id, r)
+        check("DB 已读水位正确", sql(
+            f"SELECT last_read_message_id FROM tb_im_group_member WHERE group_id = {gid} AND user_id = {u2}")
+              == str(msg2_id))
+        _, r = call("POST", f"/im/groups/{gid}/read", t2, body={"lastReadMessageId": 999999999})
+        check("已读目标不存在/不属于本群被拒绝", not r["success"], r)
+
+        _, r = call("GET", f"/im/groups/{gid}/messages/{msg2_id}/reads?type=read", t1)
+        check("已读名单：发送者可查看且只含 u2",
+              r["success"] and r["data"]["readCount"] == 1 and len(r["data"]["list"]) == 1
+              and r["data"]["list"][0]["userId"] == u2, r)
+        _, r = call("GET", f"/im/groups/{gid}/messages/{msg2_id}/reads?type=unread", t1)
+        check("未读名单为空", r["success"] and len(r["data"]["list"]) == 0, r)
+        _, r = call("GET", f"/im/groups/{gid}/messages/{msg2_id}/reads?type=read", t2)
+        check("非发送者查看他人消息名单被拒绝", not r["success"], r)
+
+        cid3 = "smoke-g-" + uuid.uuid4().hex
+        ws_g2.send_text({"type": "group_send", "groupId": gid, "content": "WS群消息", "clientMsgId": cid3})
+        ack = ws_g2.recv_json()
+        while ack.get("type") != "ack":
+            ack = ws_g2.recv_json()
+        msg3_id = ack["message"]["id"]
+        check("WS group_send 返回 ack", ack["message"]["groupId"] == gid
+              and ack["message"]["content"] == "WS群消息", ack)
+        _, r = call("GET", f"/im/groups/{gid}/messages", t1)
+        check("WS 发出的群消息已落库", any(m["id"] == msg3_id for m in r["data"]["list"]), r)
+
+        # 成员管理：u2 非群主不能加人；群主不能退群；加/踢/重新入群重置边界
+        _, r = call("POST", f"/im/groups/{gid}/members", t2, body={"userIds": [u1]})
+        check("普通成员无加人权限", not r["success"], r)
+        _, r = call("POST", f"/im/groups/{gid}/leave", t1)
+        check("群主不能直接退群", not r["success"], r)
+        t3, u3 = login("137" + str(random.randint(10000000, 99999999)))
+        _, r = call("POST", f"/im/groups/{gid}/members", t1, body={"userIds": [u3]})
+        check("群主加人成功", r["success"] and r["data"]["memberCount"] == 3, r)
+        _, r = call("DELETE", f"/im/groups/{gid}/members/{u3}", t1)
+        check("踢人成功", r["success"] and r["data"]["memberCount"] == 2, r)
+        _, r = call("GET", f"/im/groups/{gid}/messages", t3)
+        check("被踢成员无法访问群历史", not r["success"], r)
+        _, r = call("POST", f"/im/groups/{gid}/members", t1, body={"userIds": [u3]})
+        check("重新入群成功且成员数正确", r["success"] and r["data"]["memberCount"] == 3, r)
+        bounds = sql(
+            f"SELECT join_message_id || '|' || last_read_message_id FROM tb_im_group_member "
+            f"WHERE group_id = {gid} AND user_id = {u3}")
+        check("重新入群边界/游标重置为当前最新消息",
+              bounds == f"{msg3_id}|{msg3_id}", bounds)
+        _, r = call("GET", f"/im/groups/{gid}/messages", t1)
+        own_msg = next(m for m in r["data"]["list"] if m["id"] == msg2_id)
+        check("新成员不进入旧消息的已读分母", own_msg.get("audienceCount") == 1, own_msg)
+        _, r = call("GET", "/im/unread", t3)
+        check("新成员不把旧消息算未读", r["data"]["group"] == 0, r)
+
+        _, r = call("POST", f"/im/groups/{gid}/owner", t1, body={"userId": u2})
+        check("转让群主", r["success"] and r["data"]["ownerId"] == u2 and r["data"]["myRole"] == "member", r)
+        _, r = call("POST", f"/im/groups/{gid}/dissolve", t2)
+        check("新群主解散群聊", r["success"], r)
+        _, r = call("GET", f"/im/groups/{gid}/messages", t1)
+        check("解散后拒绝访问群", not r["success"], r)
+
+        _, r = call("GET", "/im/conversations", t2)
+        check("/im/conversations 仍只返回私信", all("peerId" in c for c in (r.get("data") or [])), r)
+    finally:
+        ws_g2.close()
 
     print("== seckill-service")
     # 活动时间用数据库时钟：服务与 PG 都按 TZ=Asia/Shanghai 解释不带时区的时间，

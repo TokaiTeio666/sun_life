@@ -29,6 +29,7 @@
 | [seckill-outbox-stuck.md](seckill-outbox-stuck.md) | SeckillOutboxStuck、SeckillOrdersVoided |
 | [seckill-consumer.md](seckill-consumer.md) | SeckillConsumerLagGrowing、SeckillDeadLetter |
 | [blog-user-degraded.md](blog-user-degraded.md) | BlogUserCircuitOpen、BlogUserDegradeForced |
+| [im.md](im.md) | ImRealtimePublishFailing、WebSocket 连不上 / 频繁重连；群聊 ImGroupSendFailing、ImGroupSendP99High、ImGroupPublishFailing、ImGroupSlowClients、ImGroupReadUpdateErrors、ImGroupReadCountSlow、ImGroupUnreadSlow、ImGroupMemberDrift |
 | [storage.md](storage.md) | RedisDown、RedisCpuHigh、PostgresDown、PostgresConnectionsHigh |
 | [backup.md](backup.md) | PostgresWalArchiveFailing、PostgresWalArchiveStale |
 

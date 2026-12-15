@@ -45,6 +45,15 @@ const (
 
 	// LocalCacheChannel 本地缓存失效广播频道（Redis Pub/Sub），消息体 "缓存名|key"。
 	LocalCacheChannel = "hmdp:local-cache:evict"
+
+	// IMChannel 私信实时投递广播频道（Redis Pub/Sub）。
+	// 每个 im-service 副本都订阅，收到后只投递给本机持有的 WebSocket 连接；
+	// 消息本身已落库，广播丢失时接收方下次拉取历史 / 重连即可补上。
+	IMChannel = "hmdp:im:deliver"
+
+	// IMGroupChannel 群消息实时投递广播频道（Redis Pub/Sub）。
+	// envelope 带 groupId、活跃成员 userIds 和要转发给客户端的帧；每个副本只投本机连接。
+	IMGroupChannel = "hmdp:im:group:deliver"
 )
 
 // Kafka 主题与消费者组，与 Java 版 KafkaConstants 一致。

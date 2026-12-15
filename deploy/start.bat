@@ -4,7 +4,7 @@ REM 前置：已安装 Docker Desktop 并启动（Go 编译在镜像构建阶段
 setlocal
 cd /d %~dp0\..
 
-echo 构建 4 个 Go 微服务镜像并后台启动全部服务 ...
+echo 构建 5 个 Go 微服务镜像并后台启动全部服务 ...
 docker compose -f deploy\docker-compose.yml up -d --build
 if errorlevel 1 exit /b 1
 

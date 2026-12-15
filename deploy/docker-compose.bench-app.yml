@@ -40,6 +40,10 @@ services:
     depends_on: !reset
       migrate: { condition: service_completed_successfully }
     cpus: ${APP_CPUS:-2}
+  im-service:
+    depends_on: !reset
+      migrate: { condition: service_completed_successfully }
+    cpus: ${APP_CPUS:-2}
 
   redis-exporter:
     depends_on: !reset {}

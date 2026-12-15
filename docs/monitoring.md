@@ -52,6 +52,7 @@ docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.monitoring.
 | 业务 | 各服务 `promauto` 声明 | 见下表 |
 
 **HTTP 分位数为什么用直方图**：P95 / P99 在 Prometheus 端用 `histogram_quantile` 跨实例聚合；客户端预计算的分位数无法跨副本合并。
+WebSocket 升级请求（`/im/ws`）不经过 HTTP 指标链（`pkg/web.Router.Raw`）：长连接存活时间不是请求耗时，连接数用 `hmdp_im_ws_connections` 单独观察。
 
 > Go 版没有 Redis / Kafka 客户端指标（Java 版的 `lettuce_*` 已不存在）。Redis 命令量看 redis_exporter 的 `redis_commands_processed_total`，
 > 单个请求里的 Redis / SQL 调用看 Jaeger 链路。
@@ -88,6 +89,19 @@ docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.monitoring.
 | `hmdp_feed_pushed_total` | counter | 推送写入收件箱的条数（被推送的粉丝数之和） |
 | `hmdp_feed_failure_total{stage}` | counter | `publish` 发布消息投递 Kafka 失败 / `fanout` 分发重试耗尽被跳过；非 0 表示有粉丝少收到笔记 |
 | `hmdp_like_flushed_total` / `hmdp_like_flush_failed_total` | counter | 点赞数异步回写 DB 的笔记数 / 失败次数 |
+| `hmdp_im_ws_connections` | gauge | 本副本当前持有的 WebSocket 连接数（多副本求和 = 全站在线连接数） |
+| `hmdp_im_messages_total{result}` | counter | 私信发送结果：`sent` 新消息 / `duplicate` 幂等重试 / `rejected` 参数校验失败 |
+| `hmdp_im_publish_errors_total` | counter | 跨副本实时广播发布失败；消息已落库，只影响实时性 |
+| `hmdp_im_realtime_frames_total{result}` | counter | 本副本收到广播后的处理结果：`delivered` / `no_local_connection` / `bad_payload` |
+| `hmdp_im_group_messages_total{result}` | counter | 群消息发送结果：`sent / duplicate / rejected / not_member / rate_limited / error` |
+| `hmdp_im_group_send_seconds` | histogram | 群消息发送耗时（含 DB 提交） |
+| `hmdp_im_group_publish_errors_total` / `hmdp_im_group_publish_queue_depth` | counter / gauge | 群消息异步广播发布失败 / 队列积压 |
+| `hmdp_im_group_frames_total{result}` | counter | 本副本收到群广播帧处理结果：`delivered / no_local_connection / queue_full / bad_payload` |
+| `hmdp_im_group_reads_total{result}` | counter | 群已读上报结果：`advanced / noop / rejected / rate_limited / error` |
+| `hmdp_im_group_readcount_queries_seconds` / `hmdp_im_group_unread_queries_seconds` | histogram | 群已读人数/名单、群未读/群列表查询耗时 |
+| `hmdp_im_group_member_count_drift` | gauge | `member_count` 与 active 成员行数不一致的群数（60s 巡检） |
+| `hmdp_im_ws_slow_disconnects_total` | counter | WebSocket 慢客户端发送队列满被断开次数 |
+| `hmdp_im_rate_limit_fallbacks_total` | counter | Redis 限流不可用、降级本机令牌桶次数 |
 
 > 标签只用有限枚举值，不放 userId / orderId。
 > 带 label 的指标在 `init()` 里对已知取值预热（`WithLabelValues`），否则没发生过的结果不会导出，告警查不到 0 值。

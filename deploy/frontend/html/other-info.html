@@ -41,8 +41,14 @@
       <div class="name">{{user.nickName}}</div>
       <span>杭州</span>
     </div>
-    <div class="logout-btn" @click="follow" style="text-align: center">
-      {{followed ? "取消关注" : "关注"}}
+    <div style="display: flex; flex-direction: column; gap: 6px; width: 20%">
+      <div class="logout-btn" @click="follow" style="width: 100%; text-align: center; margin-top: 0">
+        {{followed ? "取消关注" : "关注"}}
+      </div>
+      <div class="logout-btn" @click="toMessage"
+           style="width: 100%; text-align: center; margin-top: 0; background: #fff; color: #f63; border: 1px solid #f63; box-sizing: border-box">
+        私信
+      </div>
     </div>
   </div>
   <div class="introduce">
@@ -164,6 +170,13 @@
           .catch(err => {
             this.$message.error(err);
           })
+      },
+      toMessage() {
+        if (!sessionStorage.getItem("token")) {
+          location.href = "/login.html";
+          return;
+        }
+        location.href = "/messages.html?peerId=" + this.user.id;
       },
       follow() {
         axios.put("/follow/" + this.user.id + "/" + !this.followed)

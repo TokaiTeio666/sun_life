@@ -1,0 +1,1056 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=0">
+  <title>消息 - 黑马点评</title>
+  <link rel="stylesheet" href="./css/element.css">
+  <link href="./css/main.css" rel="stylesheet">
+  <style type="text/css">
+    html, body, #app { height: 100%; margin: 0; }
+    body { background: #f5f5f5; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+    .msg-page { max-width: 980px; margin: 0 auto; height: calc(100% - 8%); background: #fff; display: flex; flex-direction: column; }
+    .msg-header { height: 48px; flex: 0 0 48px; display: flex; align-items: center; padding: 0 12px; border-bottom: 1px solid #eee; position: relative; }
+    .msg-header .back { font-size: 20px; color: #333; cursor: pointer; }
+    .msg-header .title { flex: 1; text-align: center; font-size: 16px; font-weight: 600; color: #333; }
+    .msg-header .state { font-size: 12px; color: #999; min-width: 54px; text-align: right; }
+    .msg-header .state.online { color: #4caf50; }
+    .msg-body { flex: 1; display: flex; min-height: 0; }
+    .conv-pane { width: 300px; flex: 0 0 300px; border-right: 1px solid #eee; display: flex; flex-direction: column; min-height: 0; }
+    .new-chat { padding: 10px 12px; display: flex; gap: 6px; border-bottom: 1px solid #f0f0f0; }
+    .new-chat .el-input { flex: 1; min-width: 0; }
+    .conv-list { flex: 1; overflow-y: auto; }
+    .conv { display: flex; padding: 10px 12px; cursor: pointer; align-items: center; }
+    .conv:hover { background: #fafafa; }
+    .conv.active { background: #fff4ef; }
+    .avatar { width: 42px; height: 42px; border-radius: 50%; object-fit: cover; background: #eee; flex: 0 0 42px; }
+    .group-avatar { display: flex; align-items: center; justify-content: center; color: #fff; background: #ffb08f; font-size: 20px; }
+    .conv-main { flex: 1; min-width: 0; margin-left: 10px; }
+    .conv-top { display: flex; justify-content: space-between; align-items: baseline; }
+    .conv-name { font-size: 14px; color: #333; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .conv-time { font-size: 11px; color: #bbb; flex: 0 0 auto; margin-left: 6px; }
+    .conv-bottom { display: flex; justify-content: space-between; align-items: center; margin-top: 3px; }
+    .conv-last { font-size: 12px; color: #999; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .badge { min-width: 18px; height: 18px; line-height: 18px; padding: 0 5px; border-radius: 9px; background: #ff6633; color: #fff; font-size: 11px; text-align: center; flex: 0 0 auto; margin-left: 6px; }
+    .chat-pane { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+    .chat-head { height: 44px; flex: 0 0 44px; display: flex; align-items: center; padding: 0 14px; border-bottom: 1px solid #f0f0f0; }
+    .chat-head .name { font-size: 15px; color: #333; font-weight: 600; }
+    .chat-head .actions { margin-left: auto; }
+    .chat-list { flex: 1; overflow-y: auto; padding: 14px; background: #fafafa; }
+    .load-more { text-align: center; margin-bottom: 10px; }
+    .msg-row { display: flex; margin-bottom: 12px; align-items: flex-start; }
+    .msg-row.mine { justify-content: flex-end; }
+    .msg-main { max-width: 72%; display: flex; flex-direction: column; align-items: flex-start; }
+    .msg-row.mine .msg-main { align-items: flex-end; }
+    .msg-avatar { width: 32px; height: 32px; border-radius: 50%; object-fit: cover; background: #eee; margin-right: 8px; flex: 0 0 32px; }
+    .msg-sender { font-size: 11px; color: #999; margin-bottom: 3px; }
+    .bubble { max-width: 100%; padding: 8px 12px; border-radius: 8px; background: #fff; color: #333; font-size: 14px; line-height: 1.45; word-break: break-word; white-space: pre-wrap; box-shadow: 0 1px 2px rgba(0,0,0,.06); }
+    .msg-row.mine .bubble { background: #ff6633; color: #fff; }
+    .read-receipt { font-size: 11px; color: #999; margin-top: 4px; cursor: pointer; }
+    .read-receipt:hover { color: #ff6633; }
+    .msg-time { text-align: center; font-size: 11px; color: #bbb; margin: 6px 0 12px; }
+    .chat-input { flex: 0 0 auto; border-top: 1px solid #eee; padding: 10px 12px; display: flex; gap: 8px; align-items: flex-end; background: #fff; }
+    .chat-input .el-textarea { flex: 1; }
+    .empty { flex: 1; display: flex; align-items: center; justify-content: center; color: #bbb; font-size: 14px; }
+    .mobile-back { display: none; }
+    .member-add { display: flex; gap: 6px; margin-bottom: 10px; }
+    .member-add .el-input { flex: 1; }
+    .member-list { max-height: 320px; overflow-y: auto; }
+    .member-row { display: flex; align-items: center; padding: 6px 0; border-bottom: 1px solid #f5f5f5; }
+    .avatar.small { width: 32px; height: 32px; flex: 0 0 32px; }
+    .member-main { flex: 1; margin-left: 8px; display: flex; gap: 8px; align-items: center; font-size: 13px; }
+    .member-role { font-size: 11px; color: #999; }
+    .muted { color: #bbb; font-size: 13px; text-align: center; padding: 16px 0; }
+    .read-tabs { display: flex; gap: 8px; margin-bottom: 10px; }
+    @media (max-width: 680px) {
+      .msg-page { max-width: none; }
+      .conv-pane { width: 100%; flex: 1 1 100%; border-right: none; }
+      .chat-pane { display: none; }
+      .msg-body.chatting .conv-pane { display: none; }
+      .msg-body.chatting .chat-pane { display: flex; }
+      .mobile-back { display: inline-block; margin-right: 8px; color: #ff6633; cursor: pointer; }
+      .msg-page { height: 100%; }
+      .foot { display: none; }
+    }
+  </style>
+</head>
+<body>
+<div id="app">
+  <div class="msg-page">
+    <div class="msg-header">
+      <div class="back" @click="goBack"><i class="el-icon-arrow-left"></i></div>
+      <div class="title">消息<span v-if="unreadTotal>0" style="color:#ff6633;font-size:12px;margin-left:4px">({{unreadTotal > 99 ? '99+' : unreadTotal}})</span></div>
+      <div class="state" :class="{online: wsState==='online'}">{{wsStateText}}</div>
+    </div>
+
+    <div class="msg-body" :class="{chatting: !!activePeer || !!activeGroup}">
+      <div class="conv-pane">
+        <div class="new-chat">
+          <el-input size="small" v-model="newPeerId" placeholder="对方用户ID" @keyup.enter.native="startChat"></el-input>
+          <el-button size="small" type="primary" @click="startChat">私信</el-button>
+          <el-button size="small" @click="createGroupVisible=true">建群</el-button>
+        </div>
+        <div class="conv-list">
+          <div class="conv" v-for="c in mergedConversations" :key="c.type + '-' + c.id"
+               :class="{active: (c.type==='private' && activePeer && activePeer.id===c.id) || (c.type==='group' && activeGroup && activeGroup.id===c.id)}"
+               @click="openConversation(c)">
+            <div v-if="c.type==='group'" class="avatar group-avatar"><i class="el-icon-chat-dot-round"></i></div>
+            <img v-else class="avatar" :src="c.icon || defaultIcon" alt="">
+            <div class="conv-main">
+              <div class="conv-top">
+                <span class="conv-name">{{c.name}}</span>
+                <span class="conv-time">{{fmtConvTime(c.lastTime)}}</span>
+              </div>
+              <div class="conv-bottom">
+                <span class="conv-last">{{c.lastContent}}</span>
+                <span v-if="c.unread>0" class="badge">{{c.unread > 99 ? '99+' : c.unread}}</span>
+              </div>
+            </div>
+          </div>
+          <div v-if="mergedConversations.length===0" style="text-align:center;color:#bbb;font-size:13px;padding:30px 12px">
+            还没有会话<br>输入对方用户ID开始私信，或点击「建群」
+          </div>
+        </div>
+      </div>
+
+      <div class="chat-pane" v-if="activePeer || activeGroup">
+        <div class="chat-head">
+          <span class="mobile-back" @click="closeActive"><i class="el-icon-arrow-left"></i></span>
+          <span class="name" v-if="activeGroup">{{activeGroup.name}} ({{activeGroup.memberCount || 0}})</span>
+          <span class="name" v-else>{{activePeer.nickName || ('用户' + activePeer.id)}}</span>
+          <span class="actions" v-if="activeGroup">
+            <el-button size="mini" @click="openMembers">成员</el-button>
+          </span>
+        </div>
+        <div class="chat-list" ref="chatList">
+          <div class="load-more" v-if="hasMore">
+            <el-button size="mini" @click="loadHistory(true)">加载更早的消息</el-button>
+          </div>
+          <template v-for="(m, i) in messages" :key="m.id">
+            <div class="msg-time" v-if="showTime(i)">{{fmtMsgTime(m.createTime)}}</div>
+            <div class="msg-row" :class="{mine: m.fromId===myId}">
+              <img v-if="activeGroup && m.fromId!==myId" class="msg-avatar" :src="senderIcon(m.fromId)" alt="">
+              <div class="msg-main">
+                <div class="msg-sender" v-if="activeGroup && m.fromId!==myId">{{senderName(m.fromId)}}</div>
+                <div class="bubble">{{m.content}}</div>
+                <div class="read-receipt" v-if="activeGroup && m.fromId===myId && (m.msgType || 1) < 100"
+                     @click="openReadDialog(m)">{{readLabel(m)}}</div>
+              </div>
+            </div>
+          </template>
+          <div v-if="messages.length===0" style="text-align:center;color:#bbb;font-size:13px;padding:40px 0">还没有消息，打个招呼吧</div>
+        </div>
+        <div class="chat-input">
+          <el-input type="textarea" :rows="2" resize="none" maxlength="1000" show-word-limit
+                    v-model="input" placeholder="输入消息，Enter 发送（Shift+Enter 换行）"
+                    @keydown.native.enter.exact.prevent="send"></el-input>
+          <el-button type="primary" :loading="sending" @click="send">发送</el-button>
+        </div>
+      </div>
+
+      <div class="empty" v-else>
+        <div>选择一个会话，或输入用户 ID 发起私信 / 点击「建群」</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 建群 -->
+  <el-dialog title="发起群聊" :visible.sync="createGroupVisible" width="420px">
+    <el-form label-width="80px">
+      <el-form-item label="群名称">
+        <el-input v-model="groupForm.name" maxlength="64" show-word-limit placeholder="给群起个名字"></el-input>
+      </el-form-item>
+      <el-form-item label="成员ID">
+        <el-input type="textarea" :rows="3" v-model="groupForm.memberIds"
+                  placeholder="多个用户ID用逗号分隔（含自己最多 500 人）"></el-input>
+      </el-form-item>
+    </el-form>
+    <span slot="footer">
+      <el-button size="small" @click="createGroupVisible=false">取消</el-button>
+      <el-button size="small" type="primary" :loading="creatingGroup" @click="createGroup">创建</el-button>
+    </span>
+  </el-dialog>
+
+  <!-- 群成员 -->
+  <el-dialog :title="(activeGroup ? activeGroup.name : '') + ' · 成员 (' + (activeGroup ? activeGroup.memberCount : 0) + ')'"
+             :visible.sync="membersVisible" width="520px">
+    <div class="member-add" v-if="canManageMembers">
+      <el-input size="small" v-model="addMemberIds" placeholder="要添加的用户ID，逗号分隔"></el-input>
+      <el-button size="small" type="primary" @click="addMembers">添加</el-button>
+    </div>
+    <div class="member-list">
+      <div class="member-row" v-for="m in members" :key="m.userId">
+        <img class="avatar small" :src="(m.user && m.user.icon) || defaultIcon" alt="">
+        <div class="member-main">
+          <span>{{(m.user && m.user.nickName) || ('用户' + m.userId)}}</span>
+          <span class="member-role">{{memberRoleText(m)}}</span>
+        </div>
+        <el-button v-if="canManageMembers && !m.isOwner" size="mini" type="text" @click="kickMember(m)">移出</el-button>
+      </div>
+      <div v-if="members.length===0" class="muted">加载中...</div>
+    </div>
+    <div v-if="membersHasMore" style="text-align:center;margin-top:8px">
+      <el-button size="mini" @click="loadMembers(true)">加载更多</el-button>
+    </div>
+    <span slot="footer">
+      <el-button v-if="isGroupOwner" size="small" type="text" @click="transferOwner">转让群主</el-button>
+      <el-button v-if="isGroupOwner" size="small" type="danger" @click="dissolveGroup">解散群聊</el-button>
+      <el-button v-else size="small" type="warning" @click="leaveGroup">退出群聊</el-button>
+      <el-button size="small" @click="membersVisible=false">关闭</el-button>
+    </span>
+  </el-dialog>
+
+  <!-- 已读详情 -->
+  <el-dialog title="消息已读详情" :visible.sync="readDialog.visible" width="460px">
+    <div class="read-tabs">
+      <el-button size="mini" :type="readDialog.tab==='read' ? 'primary' : 'default'" @click="switchReadTab('read')">
+        已读 {{readDialog.readCount}}
+      </el-button>
+      <el-button size="mini" :type="readDialog.tab==='unread' ? 'primary' : 'default'" @click="switchReadTab('unread')">
+        未读 {{readDialog.unreadCount}}
+      </el-button>
+    </div>
+    <div class="member-list">
+      <div class="member-row" v-for="r in readDialog.list" :key="r.userId">
+        <img class="avatar small" :src="(r.user && r.user.icon) || defaultIcon" alt="">
+        <div class="member-main"><span>{{(r.user && r.user.nickName) || ('用户' + r.userId)}}</span></div>
+      </div>
+      <div v-if="readDialog.list.length===0" class="muted">暂无</div>
+    </div>
+    <div v-if="readDialog.hasMore" style="text-align:center;margin-top:8px">
+      <el-button size="mini" @click="loadReadList(true)">加载更多</el-button>
+    </div>
+    <span slot="footer">
+      <el-button size="small" @click="readDialog.visible=false">关闭</el-button>
+    </span>
+  </el-dialog>
+
+  <foot-bar :active-btn="3"></foot-bar>
+</div>
+<script src="./js/vue.js"></script>
+<script src="./js/axios.min.js"></script>
+<script src="./js/element.js"></script>
+<script src="./js/common.js"></script>
+<script src="./js/footer.js"></script>
+<script>
+  const DEFAULT_ICON = "/imgs/icons/default-icon.png";
+
+  function emptyReadDialog() {
+    return {
+      visible: false, groupId: 0, messageId: 0, tab: "read", list: [],
+      hasMore: false, cursor: 0, readCount: 0, unreadCount: 0, audienceCount: 0, loading: false
+    };
+  }
+
+  const app = new Vue({
+    el: "#app",
+    data: {
+      myId: 0,
+      conversations: [],
+      groups: [],
+      activePeer: null,
+      activeGroup: null,
+      messages: [],
+      input: "",
+      newPeerId: "",
+      sending: false,
+      hasMore: false,
+      nextBefore: 0,
+      nextAfter: 0,
+      unreadTotal: 0,
+      ws: null,
+      wsState: "connecting",
+      reconnectTimer: null,
+      closed: false,
+      defaultIcon: DEFAULT_ICON,
+      memberMap: {},
+      createGroupVisible: false,
+      groupForm: {name: "", memberIds: ""},
+      creatingGroup: false,
+      membersVisible: false,
+      members: [],
+      membersHasMore: false,
+      membersCursor: 0,
+      addMemberIds: "",
+      readDialog: emptyReadDialog(),
+      groupReadTimer: null,
+      pendingGroupReadId: 0,
+      pendingGroupReadTimer: null,
+      readCountLoading: false
+    },
+    computed: {
+      wsStateText() {
+        return this.wsState === "online" ? "已连接" : (this.wsState === "connecting" ? "连接中" : "重连中");
+      },
+      mergedConversations() {
+        const priv = this.conversations.map(c => ({
+          type: "private",
+          id: c.peerId,
+          raw: c,
+          name: (c.peer && c.peer.nickName) || ("用户" + c.peerId),
+          icon: (c.peer && c.peer.icon) || DEFAULT_ICON,
+          lastContent: c.lastContent || "",
+          lastTime: c.lastTime,
+          unread: c.unread || 0
+        }));
+        const grp = this.groups.map(g => ({
+          type: "group",
+          id: g.id,
+          raw: g,
+          name: g.name || ("群" + g.id),
+          icon: g.avatar || "",
+          lastContent: g.lastContent || "",
+          lastTime: g.lastTime || g.createTime,
+          unread: g.unread || 0
+        }));
+        return priv.concat(grp).sort((a, b) => new Date(b.lastTime || 0).getTime() - new Date(a.lastTime || 0).getTime());
+      },
+      isGroupOwner() {
+        return !!(this.activeGroup && (this.activeGroup.myRole === "owner" || this.activeGroup.ownerId === this.myId));
+      },
+      canManageMembers() {
+        return !!this.activeGroup && (this.isGroupOwner || this.activeGroup.myRole === "admin");
+      }
+    },
+    created() {
+      if (!sessionStorage.getItem("token")) {
+        location.href = "/login.html";
+        return;
+      }
+      this.queryMe();
+      this.queryConversations();
+      this.queryGroups();
+      this.queryUnreadTotal();
+      this.connectWS();
+      document.addEventListener("visibilitychange", this.onVisibilityChange);
+      const peerId = parseInt(util.getUrlParam("peerId"));
+      if (peerId > 0) {
+        this.startChatWith(peerId);
+      }
+      const groupId = parseInt(util.getUrlParam("groupId"));
+      if (groupId > 0) {
+        axios.get("/im/groups/" + groupId).then(({data}) => {
+          if (data) {
+            if (!this.groups.some(g => g.id === data.id)) this.groups.unshift(data);
+            this.openGroup(data);
+          }
+        }).catch(err => this.$message.error(err));
+      }
+    },
+    beforeDestroy() {
+      this.closed = true;
+      clearTimeout(this.reconnectTimer);
+      this.stopGroupTimers();
+      document.removeEventListener("visibilitychange", this.onVisibilityChange);
+      if (this.ws) this.ws.close();
+    },
+    methods: {
+      goBack() {
+        if (this.activePeer || this.activeGroup) {
+          this.closeActive();
+        } else {
+          location.href = "/";
+        }
+      },
+      closeActive() {
+        this.activeGroup = null;
+        this.activePeer = null;
+        this.messages = [];
+        this.hasMore = false;
+        this.nextBefore = 0;
+        this.nextAfter = 0;
+        this.memberMap = {};
+        this.stopGroupTimers();
+      },
+      stopGroupTimers() {
+        clearInterval(this.groupReadTimer);
+        this.groupReadTimer = null;
+        clearTimeout(this.pendingGroupReadTimer);
+        this.pendingGroupReadTimer = null;
+        this.pendingGroupReadId = 0;
+      },
+      queryMe() {
+        axios.get("/user/me").then(({data}) => {
+          this.myId = data.id;
+        }).catch(() => {});
+      },
+      queryConversations() {
+        axios.get("/im/conversations").then(({data}) => {
+          this.conversations = data || [];
+        }).catch(err => this.$message.error(err));
+      },
+      queryGroups() {
+        axios.get("/im/groups").then(({data}) => {
+          this.groups = data || [];
+          if (this.activeGroup) {
+            const fresh = this.groups.find(g => g.id === this.activeGroup.id);
+            if (fresh) {
+              this.activeGroup = Object.assign({}, this.activeGroup, {
+                name: fresh.name, avatar: fresh.avatar, ownerId: fresh.ownerId,
+                memberCount: fresh.memberCount, myRole: fresh.myRole
+              });
+            }
+          }
+        }).catch(err => this.$message.error(err));
+      },
+      queryUnreadTotal() {
+        axios.get("/im/unread").then(({data}) => {
+          this.unreadTotal = (data && data.total) || 0;
+        }).catch(() => {});
+      },
+      connectWS() {
+        if (this.closed) return;
+        const token = sessionStorage.getItem("token");
+        if (!token) return;
+        const proto = location.protocol === "https:" ? "wss" : "ws";
+        this.wsState = "connecting";
+        const ws = new WebSocket(proto + "://" + location.host + "/api/im/ws?token=" + encodeURIComponent(token));
+        this.ws = ws;
+        ws.onopen = () => { this.wsState = "online"; };
+        ws.onmessage = (e) => {
+          let frame;
+          try { frame = JSON.parse(e.data); } catch (_) { return; }
+          this.onFrame(frame);
+        };
+        ws.onerror = () => {};
+        ws.onclose = () => {
+          this.wsState = "offline";
+          if (this.closed) return;
+          clearTimeout(this.reconnectTimer);
+          this.reconnectTimer = setTimeout(() => this.connectWS(), 3000);
+        };
+      },
+      onFrame(frame) {
+        if (frame.type === "ready") {
+          this.myId = frame.userId;
+          if (frame.totalUnread !== undefined) {
+            this.unreadTotal = frame.totalUnread;
+          } else {
+            this.unreadTotal = (frame.unread || 0) + (frame.groupUnread || 0);
+          }
+          if (this.activeGroup) {
+            this.catchUpGroup();
+            this.refreshReadCounts();
+          }
+          return;
+        }
+        if (frame.type === "message" && frame.message) {
+          const msg = frame.message;
+          // self=true：同一账号在其他设备上发出的消息，只更新会话，不计未读
+          if (frame.self || msg.fromId === this.myId) {
+            if (this.activePeer && msg.toId === this.activePeer.id) {
+              this.appendMessage(msg);
+            }
+            this.bumpConversation(msg, true);
+            return;
+          }
+          if (this.activePeer && msg.fromId === this.activePeer.id) {
+            this.appendMessage(msg);
+            this.markRead(this.activePeer.id);
+          } else {
+            this.bumpConversation(msg);
+            this.unreadTotal++;
+          }
+          return;
+        }
+        if (frame.type === "group_message" && frame.message) {
+          this.onGroupMessage(frame.message);
+          return;
+        }
+        if (frame.type === "group_read") {
+          this.onGroupReadFrame(frame);
+          return;
+        }
+        if (frame.type === "group_membership") {
+          this.onGroupMembership(frame);
+          return;
+        }
+        if (frame.type === "ack" && frame.message) {
+          const msg = frame.message;
+          if (msg.groupId) {
+            if (this.activeGroup && this.activeGroup.id === msg.groupId) {
+              this.appendMessage(msg);
+            }
+            this.bumpGroupConversation(msg, true);
+          }
+          return;
+        }
+        if (frame.type === "read" && this.activePeer && frame.peerId === this.activePeer.id) {
+          this.unreadTotal = Math.max(0, this.unreadTotal - this.unreadOf(frame.peerId));
+          this.setConversationUnread(frame.peerId, 0);
+          return;
+        }
+        if (frame.type === "error" && frame.errorMsg) {
+          this.$message.error(frame.errorMsg);
+        }
+      },
+      onGroupMessage(msg) {
+        const active = this.activeGroup && this.activeGroup.id === msg.groupId;
+        if (active) {
+          this.appendMessage(msg);
+          this.bumpGroupConversation(msg, true);
+          if (msg.fromId !== this.myId) {
+            this.scheduleGroupRead(msg.id);
+          }
+        } else {
+          this.bumpGroupConversation(msg, msg.fromId === this.myId);
+          if (msg.fromId !== this.myId) {
+            this.unreadTotal++;
+          }
+          if (!this.groups.some(g => g.id === msg.groupId)) {
+            this.queryGroups();
+          }
+        }
+      },
+      onGroupReadFrame(frame) {
+        if (frame.userId === this.myId) {
+          const g = this.groups.find(x => x.id === frame.groupId);
+          if (g) {
+            const prev = g.unread || 0;
+            g.unread = 0;
+            g.lastReadMessageId = Math.max(g.lastReadMessageId || 0, frame.lastReadMessageId || 0);
+            this.unreadTotal = Math.max(0, this.unreadTotal - prev);
+          }
+          if (this.activeGroup && this.activeGroup.id === frame.groupId) {
+            this.activeGroup.lastReadMessageId = Math.max(this.activeGroup.lastReadMessageId || 0, frame.lastReadMessageId || 0);
+          }
+          return;
+        }
+        // 可选：若服务端未来向全群推送已读进度，这里按区间增量更新本人消息的已读人数
+        if (this.activeGroup && this.activeGroup.id === frame.groupId) {
+          this.messages.forEach(m => {
+            if (m.fromId === this.myId && m.id > frame.previousLastReadMessageId && m.id <= frame.lastReadMessageId) {
+              m.readCount = (m.readCount || 0) + 1;
+              if (m.audienceCount && m.readCount > m.audienceCount) m.readCount = m.audienceCount;
+            }
+          });
+        }
+      },
+      onGroupMembership(frame) {
+        if (frame.userId === this.myId) {
+          if (frame.action === "removed" || frame.action === "dissolved") {
+            if (this.activeGroup && this.activeGroup.id === frame.groupId) this.closeActive();
+            this.membersVisible = false;
+            this.groups = this.groups.filter(g => g.id !== frame.groupId);
+            if (frame.action === "dissolved") this.$message.warning("群聊已解散");
+          } else if (frame.action === "added") {
+            this.queryGroups();
+          }
+          this.queryUnreadTotal();
+          return;
+        }
+        const g = this.groups.find(x => x.id === frame.groupId);
+        if (g && frame.memberCount) g.memberCount = frame.memberCount;
+        if (this.activeGroup && this.activeGroup.id === frame.groupId && frame.memberCount) {
+          this.activeGroup.memberCount = frame.memberCount;
+        }
+        if (this.membersVisible && this.activeGroup && this.activeGroup.id === frame.groupId) {
+          this.loadMembers(false);
+        }
+      },
+      openConversation(c) {
+        if (c.type === "group") {
+          this.openGroup(c.raw);
+          return;
+        }
+        const raw = c.raw || c;
+        this.membersVisible = false;
+        this.activeGroup = null;
+        this.stopGroupTimers();
+        this.activePeer = {id: raw.peerId, nickName: raw.peer.nickName, icon: raw.peer.icon};
+        this.messages = [];
+        this.hasMore = false;
+        this.nextBefore = 0;
+        this.nextAfter = 0;
+        this.memberMap = {};
+        this.loadHistory(false);
+        this.markRead(raw.peerId);
+        this.setConversationUnread(raw.peerId, 0);
+      },
+      openGroup(g) {
+        this.activePeer = null;
+        this.membersVisible = false;
+        this.activeGroup = Object.assign({}, g);
+        this.messages = [];
+        this.hasMore = false;
+        this.nextBefore = 0;
+        this.nextAfter = 0;
+        this.memberMap = {};
+        this.stopGroupTimers();
+        const prevUnread = g.unread || 0;
+        if (prevUnread > 0) {
+          this.unreadTotal = Math.max(0, this.unreadTotal - prevUnread);
+          this.setGroupUnread(g.id, 0);
+        }
+        this.queryGroupMembers(g.id);
+        this.loadGroupHistory(false);
+        clearInterval(this.groupReadTimer);
+        this.groupReadTimer = setInterval(() => {
+          if (this.activeGroup && !document.hidden) this.refreshReadCounts();
+        }, 5000);
+      },
+      queryGroupMembers(gid) {
+        axios.get("/im/groups/" + gid + "/members", {params: {limit: 500}}).then(({data}) => {
+          if (!this.activeGroup || this.activeGroup.id !== gid) return;
+          const map = {};
+          (data.list || []).forEach(m => { map[m.userId] = m.user; });
+          this.memberMap = map;
+        }).catch(() => {});
+      },
+      startChat() {
+        const id = parseInt(this.newPeerId);
+        if (!(id > 0)) { this.$message.error("请输入正确的用户ID"); return; }
+        if (id === this.myId) { this.$message.error("不能给自己发私信"); return; }
+        this.startChatWith(id);
+        this.newPeerId = "";
+      },
+      startChatWith(id) {
+        let c = this.conversations.find(x => x.peerId === id);
+        if (c) {
+          this.openConversation(c);
+          return;
+        }
+        this.activeGroup = null;
+        this.stopGroupTimers();
+        this.activePeer = {id: id, nickName: "用户" + id, icon: DEFAULT_ICON};
+        this.messages = [];
+        this.hasMore = false;
+        this.nextBefore = 0;
+      },
+      loadHistory(older) {
+        if (this.activeGroup) {
+          this.loadGroupHistory(older);
+          return;
+        }
+        const peer = this.activePeer;
+        if (!peer) return;
+        const params = {peerId: peer.id, limit: 20};
+        if (older && this.nextBefore) params.beforeId = this.nextBefore;
+        axios.get("/im/messages", {params: params}).then(({data}) => {
+          if (!this.activePeer || this.activePeer.id !== peer.id) return;
+          const list = data.list || [];
+          this.hasMore = !!data.hasMore;
+          this.nextBefore = data.nextBefore || 0;
+          if (older) {
+            this.messages = list.concat(this.messages);
+          } else {
+            this.messages = list;
+            this.scrollToBottom();
+          }
+        }).catch(err => this.$message.error(err));
+      },
+      loadGroupHistory(older) {
+        const g = this.activeGroup;
+        if (!g) return;
+        const params = {limit: 20};
+        if (older && this.nextBefore) params.beforeId = this.nextBefore;
+        axios.get("/im/groups/" + g.id + "/messages", {params: params}).then(({data}) => {
+          if (!this.activeGroup || this.activeGroup.id !== g.id) return;
+          const list = data.list || [];
+          this.hasMore = !!data.hasMore;
+          this.nextBefore = data.nextBefore || 0;
+          this.nextAfter = Math.max(this.nextAfter || 0, data.nextAfter || 0);
+          if (older) {
+            this.messages = list.concat(this.messages);
+          } else {
+            this.messages = list;
+            this.scrollToBottom();
+            if (list.length) {
+              const latest = list[list.length - 1];
+              if (!document.hidden) this.scheduleGroupRead(latest.id);
+            }
+            this.refreshReadCounts();
+          }
+        }).catch(err => this.$message.error(err));
+      },
+      catchUpGroup() {
+        const g = this.activeGroup;
+        if (!g || !this.nextAfter) return;
+        axios.get("/im/groups/" + g.id + "/messages", {params: {afterId: this.nextAfter, limit: 50}}).then(({data}) => {
+          if (!this.activeGroup || this.activeGroup.id !== g.id) return;
+          (data.list || []).forEach(m => this.appendMessage(m));
+          if (data.nextAfter) this.nextAfter = data.nextAfter;
+        }).catch(() => {});
+      },
+      appendMessage(msg) {
+        if (this.messages.some(m => m.id === msg.id)) return;
+        if (this.activeGroup && msg.groupId === this.activeGroup.id && msg.id > (this.nextAfter || 0)) {
+          this.nextAfter = msg.id;
+        }
+        // 多个发送方并发时实时帧可能乱序，按 id 插入保证展示顺序与服务端一致
+        let i = this.messages.length;
+        while (i > 0 && this.messages[i - 1].id > msg.id) i--;
+        if (i === this.messages.length) {
+          this.messages.push(msg);
+        } else {
+          this.messages.splice(i, 0, msg);
+        }
+        this.scrollToBottom();
+      },
+      send() {
+        const content = (this.input || "").trim();
+        if (!content || (!this.activePeer && !this.activeGroup)) return;
+        this.sending = true;
+        if (this.activeGroup) {
+          const g = this.activeGroup;
+          axios.post("/im/groups/" + g.id + "/messages", {content: content, clientMsgId: this.uuid()}).then(({data}) => {
+            this.input = "";
+            const msg = data.message;
+            if (msg) {
+              this.appendMessage(msg);
+              this.bumpGroupConversation(msg, true);
+              this.refreshReadCounts();
+            }
+          }).catch(err => this.$message.error(err)).finally(() => { this.sending = false; });
+          return;
+        }
+        const payload = {toUserId: this.activePeer.id, content: content, clientMsgId: this.uuid()};
+        axios.post("/im/messages", payload).then(({data}) => {
+          this.input = "";
+          const msg = data.message;
+          if (msg) {
+            this.appendMessage(msg);
+            this.bumpConversation(msg, true);
+          }
+        }).catch(err => this.$message.error(err)).finally(() => { this.sending = false; });
+      },
+      markRead(peerId) {
+        axios.post("/im/conversations/" + peerId + "/read").catch(() => {});
+        this.unreadTotal = Math.max(0, this.unreadTotal - this.unreadOf(peerId));
+        this.setConversationUnread(peerId, 0);
+      },
+      scheduleGroupRead(msgId) {
+        if (!this.activeGroup || document.hidden || !(msgId > 0)) return;
+        this.pendingGroupReadId = Math.max(this.pendingGroupReadId || 0, msgId);
+        clearTimeout(this.pendingGroupReadTimer);
+        this.pendingGroupReadTimer = setTimeout(() => this.flushGroupRead(), 800);
+      },
+      flushGroupRead() {
+        const g = this.activeGroup;
+        const id = this.pendingGroupReadId;
+        this.pendingGroupReadId = 0;
+        clearTimeout(this.pendingGroupReadTimer);
+        this.pendingGroupReadTimer = null;
+        if (!g || !id) return;
+        axios.post("/im/groups/" + g.id + "/read", {lastReadMessageId: id}).then(({data}) => {
+          if (this.activeGroup && this.activeGroup.id === g.id && data) {
+            this.activeGroup.lastReadMessageId = data.lastReadMessageId || this.activeGroup.lastReadMessageId;
+          }
+          const grp = this.groups.find(x => x.id === g.id);
+          if (grp && data && data.advanced) {
+            const prev = grp.unread || 0;
+            grp.unread = 0;
+            grp.lastReadMessageId = data.lastReadMessageId;
+            this.unreadTotal = Math.max(0, this.unreadTotal - prev);
+          }
+        }).catch(() => {
+          this.pendingGroupReadId = Math.max(this.pendingGroupReadId || 0, id);
+          setTimeout(() => this.flushGroupRead(), 3000);
+        });
+      },
+      onVisibilityChange() {
+        if (document.hidden) {
+          clearTimeout(this.pendingGroupReadTimer);
+          this.pendingGroupReadTimer = null;
+          return;
+        }
+        if (this.activeGroup) {
+          const last = this.messages.length ? this.messages[this.messages.length - 1].id : 0;
+          if (last) this.scheduleGroupRead(last);
+          this.refreshReadCounts();
+        }
+      },
+      refreshReadCounts() {
+        const g = this.activeGroup;
+        if (!g || this.readCountLoading) return;
+        const ids = this.messages
+          .filter(m => m.fromId === this.myId && (m.msgType || 1) < 100)
+          .map(m => m.id);
+        const last = ids.slice(-50);
+        if (!last.length) return;
+        this.readCountLoading = true;
+        axios.post("/im/groups/" + g.id + "/read-counts", {messageIds: last}).then(({data}) => {
+          if (!this.activeGroup || this.activeGroup.id !== g.id) return;
+          const map = {};
+          (data || []).forEach(x => { map[x.messageId] = x; });
+          this.messages.forEach(m => {
+            const c = map[m.id];
+            if (c) {
+              m.readCount = c.readCount;
+              m.audienceCount = c.audienceCount;
+            }
+          });
+        }).catch(() => {}).finally(() => { this.readCountLoading = false; });
+      },
+      readLabel(m) {
+        const audience = m.audienceCount || 0;
+        const read = m.readCount || 0;
+        if (!audience) return "未读";
+        if (read >= audience) return "全部已读";
+        return read + "人已读";
+      },
+      senderName(uid) {
+        const u = this.memberMap[uid];
+        return (u && u.nickName) || ("用户" + uid);
+      },
+      senderIcon(uid) {
+        const u = this.memberMap[uid];
+        return (u && u.icon) || DEFAULT_ICON;
+      },
+      openReadDialog(m) {
+        const g = this.activeGroup;
+        if (!g) return;
+        const audience = m.audienceCount || 0;
+        const read = m.readCount || 0;
+        this.readDialog = {
+          visible: true, groupId: g.id, messageId: m.id, tab: "read", list: [],
+          hasMore: false, cursor: 0, readCount: read, unreadCount: Math.max(0, audience - read),
+          audienceCount: audience, loading: false
+        };
+        this.loadReadList(false);
+      },
+      switchReadTab(tab) {
+        if (this.readDialog.tab === tab) return;
+        this.readDialog.tab = tab;
+        this.readDialog.list = [];
+        this.readDialog.cursor = 0;
+        this.readDialog.hasMore = false;
+        this.loadReadList(false);
+      },
+      loadReadList(more) {
+        const d = this.readDialog;
+        if (!d.visible || d.loading) return;
+        const params = {type: d.tab, limit: 50};
+        if (more && d.cursor) params.cursor = d.cursor;
+        d.loading = true;
+        const tab = d.tab;
+        const messageId = d.messageId;
+        axios.get("/im/groups/" + d.groupId + "/messages/" + messageId + "/reads", {params: params}).then(({data}) => {
+          if (this.readDialog.messageId !== messageId || this.readDialog.tab !== tab) return;
+          const list = data.list || [];
+          this.readDialog.list = more ? this.readDialog.list.concat(list) : list;
+          this.readDialog.hasMore = !!data.hasMore;
+          this.readDialog.cursor = data.nextCursor || 0;
+          this.readDialog.readCount = data.readCount || 0;
+          this.readDialog.unreadCount = data.unreadCount || 0;
+          this.readDialog.audienceCount = data.audienceCount || 0;
+          const msg = this.messages.find(x => x.id === messageId);
+          if (msg) {
+            msg.readCount = data.readCount || 0;
+            msg.audienceCount = data.audienceCount || 0;
+          }
+        }).catch(err => this.$message.error(err)).finally(() => { this.readDialog.loading = false; });
+      },
+      createGroup() {
+        const name = (this.groupForm.name || "").trim();
+        if (!name) { this.$message.error("请输入群名称"); return; }
+        const memberIds = (this.groupForm.memberIds || "")
+          .split(/[,，\s]+/).map(s => parseInt(s)).filter(n => n > 0);
+        this.creatingGroup = true;
+        axios.post("/im/groups", {name: name, memberIds: memberIds}).then(({data}) => {
+          this.createGroupVisible = false;
+          this.groupForm = {name: "", memberIds: ""};
+          this.queryGroups();
+          if (data) this.openGroup(data);
+        }).catch(err => this.$message.error(err)).finally(() => { this.creatingGroup = false; });
+      },
+      openMembers() {
+        if (!this.activeGroup) return;
+        this.membersVisible = true;
+        this.members = [];
+        this.membersHasMore = false;
+        this.membersCursor = 0;
+        this.addMemberIds = "";
+        this.loadMembers(false);
+        this.queryGroupMembers(this.activeGroup.id);
+      },
+      loadMembers(more) {
+        const g = this.activeGroup;
+        if (!g) return;
+        const params = {limit: 100};
+        if (more && this.membersCursor) params.cursor = this.membersCursor;
+        axios.get("/im/groups/" + g.id + "/members", {params: params}).then(({data}) => {
+          if (!this.activeGroup || this.activeGroup.id !== g.id) return;
+          const list = data.list || [];
+          this.members = more ? this.members.concat(list) : list;
+          this.membersHasMore = !!data.hasMore;
+          this.membersCursor = data.nextCursor || 0;
+          const map = Object.assign({}, this.memberMap);
+          list.forEach(m => { map[m.userId] = m.user; });
+          this.memberMap = map;
+        }).catch(err => this.$message.error(err));
+      },
+      memberRoleText(m) {
+        if (m.isOwner) return "群主";
+        if (m.role === 1) return "管理员";
+        return "成员";
+      },
+      addMembers() {
+        const g = this.activeGroup;
+        if (!g) return;
+        const ids = (this.addMemberIds || "")
+          .split(/[,，\s]+/).map(s => parseInt(s)).filter(n => n > 0);
+        if (!ids.length) { this.$message.error("请输入要添加的用户ID"); return; }
+        axios.post("/im/groups/" + g.id + "/members", {userIds: ids}).then(({data}) => {
+          this.addMemberIds = "";
+          if (data && data.memberCount) {
+            this.activeGroup.memberCount = data.memberCount;
+            const grp = this.groups.find(x => x.id === g.id);
+            if (grp) grp.memberCount = data.memberCount;
+          }
+          this.loadMembers(false);
+          this.queryGroupMembers(g.id);
+          this.$message.success("已添加");
+        }).catch(err => this.$message.error(err));
+      },
+      kickMember(m) {
+        const g = this.activeGroup;
+        if (!g) return;
+        const name = (m.user && m.user.nickName) || ("用户" + m.userId);
+        this.$confirm("确定将「" + name + "」移出群聊吗？", "移出成员", {type: "warning"}).then(() => {
+          return axios.delete("/im/groups/" + g.id + "/members/" + m.userId);
+        }).then(({data}) => {
+          if (data && data.memberCount !== undefined) {
+            this.activeGroup.memberCount = data.memberCount;
+            const grp = this.groups.find(x => x.id === g.id);
+            if (grp) grp.memberCount = data.memberCount;
+          }
+          this.loadMembers(false);
+          this.queryGroups();
+        }).catch(err => { if (err !== "cancel" && err !== "close") this.$message.error(err); });
+      },
+      leaveGroup() {
+        const g = this.activeGroup;
+        if (!g) return;
+        this.$confirm("确定退出群聊吗？", "退出群聊", {type: "warning"}).then(() => {
+          return axios.post("/im/groups/" + g.id + "/leave");
+        }).then(() => {
+          this.membersVisible = false;
+          this.closeActive();
+          this.queryGroups();
+          this.queryUnreadTotal();
+          this.$message.success("已退出群聊");
+        }).catch(err => { if (err !== "cancel" && err !== "close") this.$message.error(err); });
+      },
+      dissolveGroup() {
+        const g = this.activeGroup;
+        if (!g) return;
+        this.$confirm("解散后所有成员将无法继续查看群聊，确定解散吗？", "解散群聊", {type: "warning"}).then(() => {
+          return axios.post("/im/groups/" + g.id + "/dissolve");
+        }).then(() => {
+          this.membersVisible = false;
+          this.closeActive();
+          this.queryGroups();
+          this.queryUnreadTotal();
+          this.$message.success("群聊已解散");
+        }).catch(err => { if (err !== "cancel" && err !== "close") this.$message.error(err); });
+      },
+      transferOwner() {
+        const g = this.activeGroup;
+        if (!g) return;
+        this.$prompt("请输入新群主的用户ID", "转让群主", {
+          inputPattern: /^\d+$/, inputErrorMessage: "请输入数字用户ID"
+        }).then(({value}) => {
+          return axios.post("/im/groups/" + g.id + "/owner", {userId: parseInt(value)});
+        }).then(({data}) => {
+          if (data) {
+            this.activeGroup = Object.assign({}, this.activeGroup, data);
+          }
+          this.queryGroups();
+          this.loadMembers(false);
+          this.$message.success("已转让群主");
+        }).catch(err => { if (err !== "cancel" && err !== "close") this.$message.error(err); });
+      },
+      bumpConversation(msg, fromSelf) {
+        // 对方发来：更新最近消息并把会话置顶；自己发出：只更新最近消息
+        const peerId = fromSelf ? msg.toId : msg.fromId;
+        let c = this.conversations.find(x => x.peerId === peerId);
+        if (!c) {
+          c = {
+            peerId: peerId,
+            peer: {id: peerId, nickName: (this.activePeer && this.activePeer.id === peerId ? this.activePeer.nickName : "用户" + peerId),
+                   icon: (this.activePeer && this.activePeer.id === peerId ? this.activePeer.icon : DEFAULT_ICON)},
+            unread: 0
+          };
+          this.conversations.unshift(c);
+        }
+        c.lastMessageId = msg.id;
+        c.lastContent = msg.content;
+        c.lastTime = msg.createTime;
+        if (!fromSelf) {
+          c.unread = (c.unread || 0) + 1;
+        }
+        this.conversations = [c].concat(this.conversations.filter(x => x.peerId !== peerId));
+      },
+      bumpGroupConversation(msg, fromSelf) {
+        const gid = msg.groupId;
+        let g = this.groups.find(x => x.id === gid);
+        if (!g) {
+          const active = this.activeGroup && this.activeGroup.id === gid ? this.activeGroup : null;
+          g = {
+            id: gid, name: active ? active.name : ("群" + gid), avatar: active ? active.avatar : "",
+            ownerId: active ? active.ownerId : 0, memberCount: active ? active.memberCount : 0,
+            myRole: active ? active.myRole : "", unread: 0, createTime: msg.createTime
+          };
+          this.groups.unshift(g);
+          this.queryGroups();
+        }
+        g.lastMessageId = msg.id;
+        g.lastContent = msg.content;
+        g.lastTime = msg.createTime;
+        if (!fromSelf) {
+          g.unread = (g.unread || 0) + 1;
+        }
+      },
+      unreadOf(peerId) {
+        const c = this.conversations.find(x => x.peerId === peerId);
+        return c ? (c.unread || 0) : 0;
+      },
+      setConversationUnread(peerId, n) {
+        const c = this.conversations.find(x => x.peerId === peerId);
+        if (c) c.unread = n;
+      },
+      setGroupUnread(groupId, n) {
+        const g = this.groups.find(x => x.id === groupId);
+        if (g) g.unread = n;
+      },
+      scrollToBottom() {
+        this.$nextTick(() => {
+          const el = this.$refs.chatList;
+          if (el) el.scrollTop = el.scrollHeight;
+        });
+      },
+      showTime(i) {
+        if (i === 0) return true;
+        const prev = new Date(this.messages[i - 1].createTime).getTime();
+        const cur = new Date(this.messages[i].createTime).getTime();
+        return cur - prev > 5 * 60 * 1000;
+      },
+      pad(n) { return n < 10 ? "0" + n : "" + n; },
+      fmtConvTime(t) {
+        if (!t) return "";
+        const d = new Date(t);
+        const now = new Date();
+        if (d.toDateString() === now.toDateString()) return this.pad(d.getHours()) + ":" + this.pad(d.getMinutes());
+        return (d.getMonth() + 1) + "-" + d.getDate();
+      },
+      fmtMsgTime(t) {
+        if (!t) return "";
+        const d = new Date(t);
+        const now = new Date();
+        const hm = this.pad(d.getHours()) + ":" + this.pad(d.getMinutes());
+        if (d.toDateString() === now.toDateString()) return hm;
+        return (d.getMonth() + 1) + "月" + d.getDate() + "日 " + hm;
+      },
+      uuid() {
+        if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
+        return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, c => {
+          const r = Math.random() * 16 | 0;
+          return (c === "x" ? r : (r & 0x3 | 0x8)).toString(16);
+        });
+      }
+    }
+  });
+</script>
+</body>
+</html>

@@ -296,6 +296,50 @@ phone: 13800138000
 
 ***
 
+### 8. 私信模块 `/im`（im-service）
+
+| 方法 | 路径 | 是否需登录 | 参数 | 说明 |
+| --- | --- | --- | --- | --- |
+| POST | `/im/messages` | 是 | JSON `{toUserId, content, clientMsgId?}` | 发送私信；`clientMsgId` 用于幂等重试 |
+| GET | `/im/conversations` | 是 | 查询参数 `limit?`（默认 50，最大 200） | 会话列表：对方信息、最近消息、未读数 |
+| GET | `/im/messages` | 是 | 查询参数 `peerId`（必填）、`beforeId?`、`limit?` | 与某人的历史消息，按 id 向上翻页 |
+| POST | `/im/conversations/{peerId}/read` | 是 | 路径参数 `peerId` | 标记该会话已读 |
+| GET | `/im/unread` | 是 | 无 | 未读总数：`data = {total, private, group}`（`total = private + group`） |
+| GET | `/im/ws` | 是（query token） | `token` 查询参数 | WebSocket 握手，协议见 [../im.md](../im.md) |
+
+发送示例：
+
+```json
+{"toUserId": 2, "content": "你好", "clientMsgId": "c-1"}
+```
+
+返回 `data.message` 为落库后的消息；重复提交同一 `clientMsgId` 时 `data.duplicate = true`，`message.id` 不变。
+
+WebSocket 地址（经网关）：`ws://localhost:8080/api/im/ws?token={token}`。
+
+**群聊接口（500 人上限）**
+
+| 方法 | 路径 | 权限 | 参数 | 说明 |
+| --- | --- | --- | --- | --- |
+| POST | `/im/groups` | 登录 | JSON `{name, memberIds}` | 建群，创建者自动为群主；含创建者 ≤500 |
+| GET | `/im/groups` | 登录 | `limit?` | 我的群列表（最近消息 + 有界未读） |
+| GET | `/im/groups/{groupId}` | active 成员 | 无 | 群详情 |
+| GET | `/im/groups/{groupId}/members` | active 成员 | `cursor?`、`limit?`（最大 500） | 成员列表（带昵称头像） |
+| POST | `/im/groups/{groupId}/members` | 群主/管理员 | JSON `{userIds}` | 加人，超 500 整批拒绝 |
+| DELETE | `/im/groups/{groupId}/members/{userId}` | 群主/管理员 | 不能踢群主 | 踢人 |
+| POST | `/im/groups/{groupId}/leave` | active 成员 | 群主需先转让/解散 | 退群 |
+| POST | `/im/groups/{groupId}/owner` | 群主 | JSON `{userId}` | 转让群主 |
+| POST | `/im/groups/{groupId}/dissolve` | 群主 | 无 | 解散群 |
+| POST | `/im/groups/{groupId}/messages` | active 成员 | JSON `{content, clientMsgId?}` | 发群消息；`clientMsgId` 幂等 |
+| GET | `/im/groups/{groupId}/messages` | active 成员 | `beforeId?` / `afterId?` 二选一、`limit?` | 历史/增量；本人消息附 `readCount/audienceCount` |
+| POST | `/im/groups/{groupId}/read` | active 成员 | JSON `{lastReadMessageId?}` | 标记已读到指定消息；不传则到最新 |
+| POST | `/im/groups/{groupId}/read-counts` | active 成员 | JSON `{messageIds}`（≤50） | 批量查询已读/未读/受众数量，不返回身份 |
+| GET | `/im/groups/{groupId}/messages/{messageId}/reads` | 发送者/群主/管理员 | `type=read\|unread`、`cursor?`、`limit?` | 已读/未读名单（带用户信息） |
+
+发送群消息返回 `data.message` 与 `data.duplicate`；标记已读返回 `data = {groupId, previousLastReadMessageId, lastReadMessageId, advanced}`。WebSocket 群帧见 [../im.md](../im.md) 第 9 节。
+
+***
+
 ## 三、空壳 Controller（暂无接口）
 
 

@@ -140,7 +140,7 @@ x-kafka-node: &kafka-node
     timeout: 10s
     retries: 18
 
-# 应用连接串（4 个服务相同）
+# 应用连接串（5 个服务相同）
 x-ha-app-env: &ha-app-env
   PG_DSN: "postgres://postgres:${POSTGRES_PASSWORD:-123456}@${HA_NET_PREFIX:-172.28.0}.31:5432,${HA_NET_PREFIX:-172.28.0}.32:5432/hmdp?sslmode=disable&target_session_attrs=read-write&connect_timeout=3"
   REDIS_SENTINEL_ADDRS: "${HA_NET_PREFIX:-172.28.0}.21:26379,${HA_NET_PREFIX:-172.28.0}.22:26379,${HA_NET_PREFIX:-172.28.0}.23:26379"
@@ -314,6 +314,9 @@ services:
     environment: *ha-app-env
     depends_on: *ha-app-deps
   seckill-service:
+    environment: *ha-app-env
+    depends_on: *ha-app-deps
+  im-service:
     environment: *ha-app-env
     depends_on: *ha-app-deps
 

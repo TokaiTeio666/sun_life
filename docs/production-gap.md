@@ -16,7 +16,7 @@
 当前仓库已经从**单体教学项目**演进为**可演示、可压测、可演练故障的分布式系统原型**：
 
 - 技术上覆盖了生产系统的主要构件：多服务、多副本、消息队列、多级缓存、存储高可用、监控与链路追踪；
-- 有真实测量支撑：JMeter 压测、容量基线、故障演练、42 项端到端冒烟测试；
+- 有真实测量支撑：JMeter 压测、容量基线、故障演练、80+ 项端到端冒烟测试；
 - 但在**业务闭环、数据一致性兜底、跨机部署、安全合规、自动化交付**五件事上仍是演示级。
 
 一句话：**名词已经接近生产，责任边界还停留在学习项目。** 从“原型”到“生产”的距离，主要不是再引入一个中间件，而是把上述五件事补成可重复、可验证、可追责的流程。
@@ -27,7 +27,7 @@
 
 | 维度 | 原版黑马点评 | 当前仓库 |
 | --- | --- | --- |
-| 应用形态 | Spring Boot 单体，一个 jar | **4 个 Go 微服务**（user / shop / blog / seckill）+ nginx 网关，各服务可独立多副本 |
+| 应用形态 | Spring Boot 单体，一个 jar | **5 个 Go 微服务**（user / shop / blog / seckill / im）+ nginx 网关，各服务可独立多副本 |
 | 数据库 | MySQL 8，单机 | **PostgreSQL 16**，主从 + 自动切换（可选） |
 | 消息队列 | Redis Stream，单线程消费 | **Kafka 3.7**，可选 3 broker；批量消费、重试、死信、手动位点 |
 | 缓存 | Redis + 逻辑过期 / 互斥锁 | **本地缓存 + Redis 多级**、布隆过滤器、TTL 抖动、Pub/Sub 跨副本失效 |
@@ -48,10 +48,13 @@
   - user：登录态（每个请求都要）；
   - shop：读多写少的店铺详情与类型；
   - blog：笔记、点赞、关注、Feed、上传；
-  - seckill：秒杀瞬时写流量，可独立扩容与限流。
+  - seckill：秒杀瞬时写流量，可独立扩容与限流；
+  - im：长连接与私信实时投递，按连接数独立扩容。
 - 应用无状态：token 存 Redis，文件走共享卷，定时任务用分布式锁互斥。
-- 网关（nginx）：按路径前缀路由、上游负载均衡、keep-alive、秒杀按 IP 限流、gzip 与静态缓存。
-- **边界**：4 个服务共用一个 PG 实例，只按表划分归属；服务间只有 1 处 HTTP 调用（blog → user，已加超时 / 重试预算 / 熔断 / 降级），没有服务发现、配置中心、RPC 框架、分布式事务。
+- 网关（nginx）：按路径前缀路由、上游负载均衡、keep-alive、秒杀按 IP 限流、WebSocket Upgrade、gzip 与静态缓存。
+- **边界**：5 个服务共用一个 PG 实例，只按表划分归属；服务间只有 2 处 HTTP 调用（blog → user、im → user，均为批量查用户），
+  其中 blog → user 已加超时 / 重试预算 / 熔断 / 降级，im → user 失败时昵称头像用占位；没有服务发现、配置中心、RPC 框架、分布式事务。
+- **实时通讯**：WebSocket 连接表在各副本本地，跨副本经 Redis Pub/Sub 广播；消息以数据库为准，实时投递为尽力而为。
 
 ### 3.2 秒杀与消息可靠性
 
@@ -114,7 +117,7 @@
 ### 3.8 验证体系
 
 - JMeter 压测脚本与容量基线报告（组件上限、单实例拐点、安全容量）；
-- 42 项端到端冒烟测试（全部经网关），GitHub Actions CI 每次提交运行 vet / test / lint / 冒烟；
+- 80+ 项端到端冒烟测试（全部经网关），GitHub Actions CI 每次提交运行 vet / test / lint / 冒烟；
 - 故障演练脚本与演练记录：存储切换、秒杀一致性（崩溃 / Kafka 不可用 / 库存漂移）、PITR、可观测与降级；
 - 11 个 Go 单元测试文件（布隆哈希对齐、错误分类、指标路由、Feed、发号、outbox、日志、熔断降级等）。
 
@@ -298,6 +301,6 @@
 | 备份与恢复 | [backup-restore.md](backup-restore.md) |
 | 告警处理手册 | [runbook/](runbook/README.md) |
 | 一致性 / PITR / 可观测演练 | `deploy/drills/seckill_consistency_drill.py`、`deploy/backup/pitr_drill.py`、`deploy/drills/observability_drill.py` |
-| 冒烟测试 | `hmdp-go/scripts/smoke_test.py`（42 项） |
+| 冒烟测试 | `hmdp-go/scripts/smoke_test.py`（80+ 项） |
 | 故障演练脚本 | `deploy/ha/failover_drill.py` |
 | 告警规则 | `deploy/monitoring/prometheus/rules/hmdp-alerts.yml` |

@@ -8,7 +8,7 @@
 #   在 deploy/.env 里配置 IM_TYPE=feishu|wecom|dingtalk 与 IM_WEBHOOK_URL；不配置时只记录（GET :9097/messages）
 #
 # 抓取目标：
-#   4 个 Go 服务各副本  {user,shop,blog,seckill}-service:909{1..4}/actuator/prometheus（Docker DNS 自动发现所有副本）
+#   5 个 Go 服务各副本  {user,shop,blog,seckill,im}-service:909{1..5}/actuator/prometheus（Docker DNS 自动发现所有副本）
 #   Redis       redis-exporter:9121
 #   PostgreSQL  postgres-exporter:9187
 #   Kafka       kafka-exporter:9308（消费组 lag、DLT 消息数）

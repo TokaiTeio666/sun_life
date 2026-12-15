@@ -74,7 +74,7 @@ jobs:
       - name: compose up
         run: docker compose -f deploy/docker-compose.yml up -d --build --wait --wait-timeout 300
 
-      - name: smoke test（经网关 42 项）
+      - name: smoke test（经网关 80+ 项，含 WebSocket 私信/群聊）
         run: python hmdp-go/scripts/smoke_test.py --base http://localhost:8081
 
       - name: 告警规则 / 面板 与导出指标一致性
@@ -105,7 +105,7 @@ jobs:
       packages: write
     strategy:
       matrix:
-        service: [user, shop, blog, seckill]
+        service: [user, shop, blog, seckill, im]
     steps:
       - uses: actions/checkout@v4
 

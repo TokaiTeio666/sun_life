@@ -88,6 +88,103 @@ groups:
         annotations:
           summary: "{{ $labels.instance }} 常驻内存 {{ $value | humanize1024 }}B"
 
+      # im-service 跨副本实时广播持续失败：消息已落库，只影响在线接收方的实时性
+      - alert: ImRealtimePublishFailing
+        expr: increase(hmdp_im_publish_errors_total{job="hmdp-app"}[5m]) > 3
+        for: 2m
+        labels: {severity: P1}
+        annotations:
+          summary: "im-service 私信实时广播持续失败（5 分钟 {{ $value }} 次）"
+          description: "消息已写入 PostgreSQL，在线接收方可能收不到实时推送；检查 Redis 可用性与 im-service 日志。恢复后客户端拉取历史即可补齐。"
+          runbook_url: "https://github.com/TokaiTeio666/sun_life/blob/master/docs/runbook/im.md#imrealtimepublishfailing"
+
+      # ---------------- 群聊（500 人） ----------------
+      # 群消息失败率（error / not_member；rejected 多为参数校验，不纳入失败率分子）
+      - alert: ImGroupSendFailing
+        expr: |
+          (
+            sum(rate(hmdp_im_group_messages_total{job="hmdp-app", result=~"error|not_member"}[5m]))
+            /
+            clamp_min(sum(rate(hmdp_im_group_messages_total{job="hmdp-app", result=~"sent|duplicate|error|not_member|rejected"}[5m])), 1e-9)
+          ) > 0.005
+        for: 5m
+        labels: {severity: P1}
+        annotations:
+          summary: "im-service 群消息失败率 {{ $value | humanizePercentage }}（> 0.5%）"
+          description: "群消息发送失败（数据库/服务异常或权限校验异常）。检查 PostgreSQL、im-service 日志与群成员状态。"
+          runbook_url: "https://github.com/TokaiTeio666/sun_life/blob/master/docs/runbook/im.md#imgroupsendfailing"
+
+      - alert: ImGroupSendP99High
+        expr: |
+          histogram_quantile(0.99, sum by (le) (
+            rate(hmdp_im_group_send_seconds_bucket{job="hmdp-app"}[5m])
+          )) > 0.3
+        for: 5m
+        labels: {severity: P1}
+        annotations:
+          summary: "im-service 群消息发送 P99 = {{ $value | humanizeDuration }}（> 300ms）"
+          description: "群消息发送事务变慢；检查 PostgreSQL 锁等待/连接池、热点群并发、异步发布队列是否积压。"
+          runbook_url: "https://github.com/TokaiTeio666/sun_life/blob/master/docs/runbook/im.md#imgroupsendp99high"
+
+      - alert: ImGroupPublishFailing
+        expr: increase(hmdp_im_group_publish_errors_total{job="hmdp-app"}[5m]) > 5
+        for: 2m
+        labels: {severity: P1}
+        annotations:
+          summary: "im-service 群消息广播持续失败（5 分钟 {{ $value }} 次）"
+          description: "群消息已落库，在线成员可能收不到实时推送；检查 Redis 可用性、im-service 日志与发布队列深度。客户端拉历史可补齐。"
+          runbook_url: "https://github.com/TokaiTeio666/sun_life/blob/master/docs/runbook/im.md#imgrouppublishfailing"
+
+      - alert: ImGroupSlowClients
+        expr: sum(rate(hmdp_im_ws_slow_disconnects_total{job="hmdp-app"}[5m])) > 1
+        for: 5m
+        labels: {severity: P1}
+        annotations:
+          summary: "WebSocket 慢客户端断开速率 {{ $value | humanize }}/s"
+          description: "群消息扇出或客户端读取速度不足，发送队列满导致连接被断开。检查大群在线数、消息速率与前端处理能力。"
+          runbook_url: "https://github.com/TokaiTeio666/sun_life/blob/master/docs/runbook/im.md#imgroupslowclients"
+
+      - alert: ImGroupReadUpdateErrors
+        expr: increase(hmdp_im_group_reads_total{job="hmdp-app", result="error"}[5m]) > 0
+        for: 2m
+        labels: {severity: P2}
+        annotations:
+          summary: "im-service 群已读水位更新失败"
+          description: "标记已读写数据库失败，可能影响未读角标与已读人数；检查 PostgreSQL 与 im-service 日志。"
+          runbook_url: "https://github.com/TokaiTeio666/sun_life/blob/master/docs/runbook/im.md#imgroupreadupdateerrors"
+
+      - alert: ImGroupReadCountSlow
+        expr: |
+          histogram_quantile(0.99, sum by (le) (
+            rate(hmdp_im_group_readcount_queries_seconds_bucket{job="hmdp-app"}[5m])
+          )) > 0.1
+        for: 5m
+        labels: {severity: P2}
+        annotations:
+          summary: "im-service 群已读人数/名单查询 P99 = {{ $value | humanizeDuration }}（> 100ms）"
+          runbook_url: "https://github.com/TokaiTeio666/sun_life/blob/master/docs/runbook/im.md#imgroupreadcountslow"
+
+      - alert: ImGroupUnreadSlow
+        expr: |
+          histogram_quantile(0.99, sum by (le) (
+            rate(hmdp_im_group_unread_queries_seconds_bucket{job="hmdp-app"}[5m])
+          )) > 0.2
+        for: 5m
+        labels: {severity: P2}
+        annotations:
+          summary: "im-service 群未读/群列表查询 P99 = {{ $value | humanizeDuration }}（> 200ms）"
+          description: "检查用户加入的群数量、tb_im_group_message (group_id, id DESC) 索引与缓存。"
+          runbook_url: "https://github.com/TokaiTeio666/sun_life/blob/master/docs/runbook/im.md#imgroupunreadslow"
+
+      - alert: ImGroupMemberDrift
+        expr: max(hmdp_im_group_member_count_drift{job="hmdp-app"}) > 0
+        for: 5m
+        labels: {severity: P2}
+        annotations:
+          summary: "im-service 有 {{ $value }} 个群的 member_count 与 active 成员数不一致"
+          description: "成员变更事务异常或人工改库；检查成员行并用群详情重算/修复 member_count。"
+          runbook_url: "https://github.com/TokaiTeio666/sun_life/blob/master/docs/runbook/im.md#imgroupmemberdrift"
+
       # blog → user-service 熔断（services/blog/userclient.go）：打开期间作者昵称头像返回降级数据
       - alert: BlogUserCircuitOpen
         expr: max(hmdp_circuit_state{target="user-service"}) == 2

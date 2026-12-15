@@ -14,9 +14,9 @@ alerting:
         - targets: [alertmanager:9093]
 
 scrape_configs:
-  # 应用：4 个 Go 微服务。Docker DNS 把服务名解析为该服务所有副本 IP，扩缩容后 15s 内自动发现。
+  # 应用：5 个 Go 微服务。Docker DNS 把服务名解析为该服务所有副本 IP，扩缩容后 15s 内自动发现。
   # job 名沿用 hmdp-app，告警规则与 Grafana 面板不用改；按服务区分用 application 标签
-  # （user-service / shop-service / blog-service / seckill-service）
+  # （user-service / shop-service / blog-service / seckill-service / im-service）
   - job_name: hmdp-app
     metrics_path: /actuator/prometheus
     scrape_interval: 5s
@@ -36,6 +36,10 @@ scrape_configs:
       - names: [seckill-service]
         type: A
         port: 9094
+        refresh_interval: 15s
+      - names: [im-service]
+        type: A
+        port: 9095
         refresh_interval: 15s
 
   - job_name: redis

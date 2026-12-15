@@ -46,9 +46,12 @@
         <div class="name">{{blog.name}}</div>
         <span class="time">{{formatTime(new Date(blog.createTime))}}</span>
       </div>
-      <div style="width: 20%">
+      <div style="width: 20%; display: flex; flex-direction: column; gap: 6px">
         <div class="logout-btn" @click="follow" v-show="!user || user.id !== blog.userId ">
           {{followed ? '取消关注' : '关注'}}
+        </div>
+        <div class="logout-btn" @click="toMessage" v-show="!user || user.id !== blog.userId ">
+          私信
         </div>
       </div>
 
@@ -252,6 +255,13 @@
         axios.get("/follow/or/not/" + this.blog.userId)
           .then(({data}) => this.followed = data)
           .catch(this.$message.error)
+      },
+      toMessage(){
+        if(!this.user){
+          location.href = "/login.html";
+          return;
+        }
+        location.href = "/messages.html?peerId=" + this.blog.userId;
       },
       follow(){
         axios.put("/follow/" + this.blog.userId + "/" + !this.followed)
