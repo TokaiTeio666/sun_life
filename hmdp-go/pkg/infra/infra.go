@@ -38,6 +38,12 @@ func NewPG(ctx context.Context, defaultPoolMax int) (*pgxpool.Pool, error) {
 	cfg.MinConns = int32(min(4, int(cfg.MaxConns)))
 	cfg.MaxConnIdleTime = 10 * time.Minute
 	cfg.MaxConnLifetime = 30 * time.Minute
+	// 回源 DB 的连接超时 800ms（DB_CONN_TIMEOUT_MS）：
+	//   - 建连（TCP + PG 握手）超过 800ms 放弃，pgx 换下一个主机/报错；
+	//   - 从连接池等连接的超时没有池级配置，由请求 ctx 的截止时间控制，见 DBTimeout。
+	// 两种超时都会落到 web.writeError 的 db_conn_timeout 分支：503 + Retry-After，而不是让请求一直挂着。
+	connectTimeout := config.Millis("DB_CONN_TIMEOUT_MS", 800)
+	cfg.ConnConfig.ConnectTimeout = connectTimeout
 	// 主从切换后尽快发现坏连接（默认 1 分钟）
 	cfg.HealthCheckPeriod = 5 * time.Second
 	if telemetry.Enabled() {
@@ -60,6 +66,14 @@ func NewPG(ctx context.Context, defaultPoolMax int) (*pgxpool.Pool, error) {
 	}
 	slog.Info("PostgreSQL 连接池就绪", "maxConns", cfg.MaxConns, "hosts", strings.Join(hosts, ","))
 	return pool, nil
+}
+
+// DBTimeout 给一次 DB 回源（从连接池等连接 + 执行查询）加上 800ms 的截止时间（DB_CONN_TIMEOUT_MS）。
+// pgxpool 没有 Hikari connection-timeout 那样的「等连接超时」配置，等连接只能靠 ctx 的截止时间：
+// 池里连接都被占满时，请求最多等 800ms 就返回 context.DeadlineExceeded，被 web.writeError 映射成
+// 503 + Retry-After（reason=db_conn_timeout），不会无限排队。
+func DBTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, config.Millis("DB_CONN_TIMEOUT_MS", 800))
 }
 
 // NewRedis 按环境变量创建 Redis 客户端：

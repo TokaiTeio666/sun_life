@@ -44,6 +44,7 @@ docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.monitoring.
 | 层 | 来源 | 关键指标 |
 | --- | --- | --- |
 | 应用 | prometheus/client_golang（`hmdp-go/pkg/web`） | `http_server_requests_seconds_*`（按接口的 QPS / 错误 / 直方图，标签 `application,method,uri,status`）、`go_*`（goroutine、GC、堆）、`process_*`（CPU、RSS）、`hmdp_db_gate_*`（回源 DB 并发闸） |
+| API 网关 | services/gateway（Gin，管理端口 9090） | `hmdp_gateway_requests_seconds{method,route,status}`：网关转发耗时；`route` 是路径第一段（`/shop`、`/voucher-order` …，未知路径 `unmatched`），基数有界 |
 | Redis | redis_exporter | ops/s、主线程 CPU、内存、命中率、慢查询、连接数、`seckill:order:*` 集合大小 |
 | PostgreSQL | postgres-exporter（:9187，开启 `stat_statements` 采集器 + `deploy/monitoring/postgres-exporter/queries.yaml` 自定义查询）+ 慢语句日志 | TPS（`pg_stat_database_xact_*`）、元组读写、连接数（`pg_stat_database_numbackends` / `pg_conn_limit_max_connections`）、活跃会话（`pg_activity_active_backends`）、锁等待会话（`pg_lock_waiting_sessions`）、死锁、最长活跃语句（`pg_activity_max_active_seconds`）、Top SQL（`pg_stat_statements_*`） |
 | Kafka | kafka-exporter | 每个分区的 offset（流入速率）、消费组 lag、DLT 消息数 |
@@ -60,14 +61,15 @@ docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.monitoring.
 
 | 指标 | 类型 | 含义 |
 | --- | --- | --- |
-| `hmdp_seckill_requests_total{result}` | counter | 秒杀请求结果：success / sold_out / duplicate / not_started / ended / `sold_out_flag`（被售罄本地标记直接拒绝，未执行 Lua） |
+| `hmdp_seckill_requests_total{result}` | counter | 秒杀请求结果：success / sold_out / duplicate / not_started / ended / `sold_out_flag`（被售罄本地标记直接拒绝，未执行 Lua）/ `idempotent_replay`（带 `Idempotency-Key` 的重放：直接返回第一次成功时的订单号，不再执行 Lua） |
 | `hmdp_seckill_send_failure_total` | counter | 订单消息异步投递失败次数；不再回滚库存，条目留在 outbox 由 relay 重发 |
 | `hmdp_seckill_outbox_size` / `hmdp_seckill_outbox_oldest_seconds` | gauge | outbox 中未确认投递的订单数 / 最老条目的年龄（每个副本独立计算同一个值） |
 | `hmdp_seckill_outbox_resent_total{result}` | counter | relay 重发结果：ok / failed |
 | `hmdp_seckill_outbox_voided_total{result}` | counter | 超过放弃时间的条目：`voided` 已作废并回补库存 / `already_created` 订单其实已创建（只是确认丢了） |
 | `hmdp_seckill_orders_created_total{path}` | counter | 消费端实际落库订单数；`batch` 批量快速路径、`single` 逐条降级路径 |
 | `hmdp_seckill_stock_update_orders` | histogram | 批量落库时每条库存 UPDATE 合并的订单数，`_sum / _count` = **批量聚合度**，`_count` = 热点行 UPDATE 次数 |
-| `hmdp_seckill_orders_duplicate_total` | counter | 重复投递被幂等跳过的订单消息数 |
+| `hmdp_seckill_orders_duplicate_total` | counter | 重复投递被幂等跳过的订单消息数（订单 id 主键冲突） |
+| `hmdp_seckill_unique_rejected_total` | counter | 数据库部分唯一索引 `uq_voucher_order_user_voucher` 拦截的重复订单数（Redis 一人一单失效时的兜底；Redis 多扣的库存由对账回补） |
 | `hmdp_seckill_batch_fallback_total` | counter | 批量落库失败降级为逐条的批次数 |
 | `hmdp_seckill_db_stock_short_total` | counter | 消费时 DB 库存不足（Redis 与 DB 不一致） |
 | `hmdp_seckill_db_unavailable_waits_total` | counter | 落库时数据库不可用（主从切换中）原地等待重试的次数 |
@@ -125,7 +127,7 @@ docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.monitoring.
 | HighP99Latency | P1 | 同时段 DB 并发闸占用、Redis CPU、PG 锁等待 | 找到先饱和的组件；临时手段：扩副本、网关限流 |
 | DbGateSaturated | P1 | DB 并发闸面板、PG 慢语句 / 锁等待、Redis 命中率 | 回源 DB 的请求在排队：DB 慢就先查 SQL；缓存命中率掉了先查缓存；都正常才调 `DB_GATE_PERMITS`（需满足 `副本数 × DB_POOL_MAX < max_connections`） |
 | OverloadShedding | P1 | `reason` 标签、PG 慢语句、缓存命中率 | `db_gate`：回源并发超过许可数，先查 DB 为什么慢 / 缓存为什么没命中；`db_conn_timeout`：没走并发闸的接口在等连接；`storage_unavailable`：存储切换超过 1 分钟仍未恢复，按 RedisDown / PostgresDown 处理。确认是容量不足再扩副本或调 `DB_GATE_PERMITS` |
-| GoroutinesHigh | P2 | goroutine 面板走势 | 持续上涨疑似泄漏（下游调用无超时、channel 无人接收）：`MGMT_ADDR` 上暂无 pprof，先看日志与链路里卡住的下游 |
+| GoroutinesHigh | P2 | goroutine 面板走势 | 持续上涨疑似泄漏（下游调用无超时、channel 无人接收）：各服务 `MGMT_ADDR`（909x）已暴露 `/debug/pprof/*`（`PPROF_ENABLED=false` 可关），`go tool pprof http://127.0.0.1:909x/debug/pprof/goroutine` 看卡住的位置，或 `profile?seconds=30` 抓 CPU 热点；再看日志与链路里卡住的下游 |
 | AppMemoryHigh | P2 | 内存面板（堆 vs RSS）、GC 面板 | 堆持续上涨疑似泄漏；堆平稳而 RSS 高多为本地缓存容量（`LOGIN_LOCAL_CACHE_MAX_SIZE` 等）偏大 |
 | **SeckillOversellRisk** | P0 | `hmdp_seckill_stock{voucher}` 两条线 | Redis 比 DB 多（丢了扣减）：以 DB 为准修正 Redis，见 [runbook](runbook/seckill-stock-gap.md) |
 | SeckillStockGapNotConverging | P1 | 死信、DB 库存不足计数 | 无积压但 Redis 扣了没订单：先补偿死信，再以 DB 为准修正 |

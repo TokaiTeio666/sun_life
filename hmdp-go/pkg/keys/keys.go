@@ -43,6 +43,11 @@ const (
 	OrderStatusKey        = "order:status:"
 	OrderStatusTTL        = 5 * time.Minute
 
+	// SeckillIdemKey 秒杀下单幂等键：seckill:idem:{userId}:{Idempotency-Key} → 成功下单返回的 orderId。
+	// 客户端（秒杀页）每次提交生成一个 UUID，超时重试 / 连点复用同一个，24h 内重放都返回同一个订单号。
+	SeckillIdemKey = "seckill:idem:"
+	SeckillIdemTTL = 24 * time.Hour
+
 	// LocalCacheChannel 本地缓存失效广播频道（Redis Pub/Sub），消息体 "缓存名|key"。
 	LocalCacheChannel = "hmdp:local-cache:evict"
 )

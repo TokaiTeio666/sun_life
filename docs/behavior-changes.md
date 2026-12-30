@@ -41,7 +41,7 @@
 | 活动已结束 | 可下单 | `秒杀已经结束` |
 | 活动时间缓存不存在（如启动后才导入的券） | — | 跳过时间校验（兼容旧数据） |
 | `GET /voucher-order/status/{orderId}` | 每次查 DB | 先查 Redis 短缓存（5 分钟），未命中查 DB；返回值含义不变（0 = 尚未落库） |
-| 超时关单后同一用户再次抢购 | 允许 | 仍允许（订单表不加唯一索引，见 4.2） |
+| 超时关单后同一用户再次抢购 | 允许 | 仍允许（部分唯一索引不含已取消 / 已退款的订单，见 4.2） |
 | 消费者落库 | 逐条：用户锁 + SELECT 判重 + 扣库存 + INSERT | 批量：按券聚合 `stock = stock - n` + 多值 INSERT；失败降级逐条；单条仍失败重试 3 次后进 DLT |
 | 消费端拿用户锁失败 | **ack 并丢弃消息（丢单）** | 不再使用消费端锁；重复消息靠订单 id 主键幂等 |
 
@@ -75,6 +75,9 @@
 - 并发闸只覆盖经 `CacheClient` 回源和商铺详情的直查；其他接口过载时走第二行（等 800ms）。
 - 调用方需要把 503 当作可重试的失败。nginx 的 `proxy_next_upstream` 只对 `error timeout` 重试，不会把 503 转给其他副本放大流量。
 - Kafka 消费者和定时任务共用连接池，等连接的超时同样变成 800ms；它们不经过并发闸，超时后走原有的重试 / 死信流程。
+- Go 版补记（2026-12-30）：上面两条在 Go 版原先只存在于文档（pgx 没有池级等连接超时，Java 的 Hikari `connection-timeout` 没有对应实现）。
+  现在 `DB_CONN_TIMEOUT_MS`（默认 800）同时用于两处：pgx 建连超时（`ConnConfig.ConnectTimeout`）与回源 ctx 截止时间（`infra.DBTimeout`，商铺详情 `getShopFromDB` 使用），
+  超时统一落到 `web.writeError` 的 `db_conn_timeout` 分支：HTTP 503 + `Retry-After: 1`。
 
 本机验证（1 个副本，`DB_POOL_MAX=4`，MySQL 限到 0.05 核模拟变慢，300 并发压关缓存的 `/shop/1` 20s；同机，不作基线）：
 
@@ -365,8 +368,12 @@ DB 订单 2000 行、DB 与 Redis 库存都是 98000；期间 `INCR` 0 次（`OR
 
 ### 4.2 刻意没有做的
 
-订单表**不加** `(user_id, voucher_id)` 唯一索引：超时关单会把用户从 `seckill:order:{id}` 中移除、允许再次抢购，
-唯一索引会导致第二次抢购的订单写库失败而 Redis 库存已扣。一人一单由 `seckill.lua` 原子保证。
+订单表**加**部分唯一索引 `uq_voucher_order_user_voucher ON tb_voucher_order (user_id, voucher_id) WHERE status IN (1, 2, 3, 5)`（迁移 `00002_order_unique_index.sql`，2026-12-30）：
+
+- 「一人一单」第一层仍是 Redis `seckill:order:{id}` Set（Lua `SISMEMBER`）；唯一索引是第二层兜底：主从切换丢写、Redis 被清空重建时 Set 少成员，同一用户的第二张有效订单会被数据库拦下；
+- 只约束有效订单（1 未支付 / 2 已支付 / 3 已核销 / 5 退款中）：status=4（已取消 / outbox 作废占位）与 6（已退款）不占名额，所以超时关单、作废、退款后仍可再次抢购同一张券（最初担心「第二次抢购写库失败」的场景不会发生）；
+- 冲突时消费端 `handleOne` 收到 SQLSTATE 23505（约束名 `uq_voucher_order_user_voucher`），按重复下单跳过并计入 `hmdp_seckill_unique_rejected_total`，事务回滚不会扣 DB 库存；Redis 已多扣的 1 个库存由对账在静默窗口内以 DB 为准回补；
+- 批量落库（`CopyFrom`）撞上唯一索引会让整批失败并降级为逐条处理，结果同样是逐条跳过，不影响正常订单。
 
 ## 5. 部署与运维
 

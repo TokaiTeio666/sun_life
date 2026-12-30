@@ -84,8 +84,12 @@ func (h *handler) routes(rt *web.Router) {
 
 // ---------------------------------------------------------------- 商铺详情：多级缓存
 
+// getShopFromDB 回源 PostgreSQL：等连接 + 查询一共最多 800ms（DB_CONN_TIMEOUT_MS），
+// 超时按过载处理（503 + Retry-After，reason=db_conn_timeout）。
 func (h *handler) getShopFromDB(ctx context.Context, id int64) (*Shop, error) {
-	s, err := scanShop(h.db.QueryRow(ctx, `SELECT `+shopColumns+` FROM tb_shop WHERE id = $1`, id))
+	qctx, cancel := infra.DBTimeout(ctx)
+	defer cancel()
+	s, err := scanShop(h.db.QueryRow(qctx, `SELECT `+shopColumns+` FROM tb_shop WHERE id = $1`, id))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}

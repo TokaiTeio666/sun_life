@@ -26,7 +26,7 @@ import (
 
 var (
 	seckillRequests = promauto.NewCounterVec(prometheus.CounterOpts{
-		Name: "hmdp_seckill_requests_total", Help: "秒杀请求结果（success / sold_out / duplicate / not_started / ended / sold_out_flag）",
+		Name: "hmdp_seckill_requests_total", Help: "秒杀请求结果（success / sold_out / duplicate / not_started / ended / sold_out_flag / idempotent_replay）",
 	}, []string{"result"})
 	sendFailures = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "hmdp_seckill_send_failure_total", Help: "订单消息异步发送失败次数（不回滚，条目留在 outbox 由 relay 重发）",
@@ -35,20 +35,24 @@ var (
 
 // 预热带 label 的指标：没出现过的结果也导出 0 值，告警规则与看板才查得到。
 func init() {
-	for _, r := range []string{"success", "sold_out", "duplicate", "not_started", "ended", "sold_out_flag"} {
+	for _, r := range []string{"success", "sold_out", "duplicate", "not_started", "ended", "sold_out_flag", "idempotent_replay"} {
 		seckillRequests.WithLabelValues(r)
 	}
 }
 
-// seckillScript 原子完成活动时间校验 + 库存校验 + 一人一单 + 扣库存 + 写 outbox。
-// 返回：0 成功；1 库存不足；2 重复下单；3 未开始；4 已结束。
+// seckillScript 原子完成幂等键查重 + 活动时间校验 + 库存校验 + 一人一单 + 扣库存 + 写 outbox（+ 记录幂等键）。
+// 返回：0 成功；1 库存不足；2 重复下单；3 未开始；4 已结束；5 幂等键重放（已成功过，直接返回当时的订单号）。
 //
 // 成功时在同一个脚本里把待发订单写入 seckill:outbox（ZSET，score = 写入时间 ms）：扣减与「待发记录」
 // 要么都在、要么都不在。之后进程在发 Kafka 前崩溃，也会被 relay 从 outbox 里捞出来补发（见 outbox.go）。
-// ARGV：voucherId, userId, orderId
+// 带幂等键时，在同一个脚本里把 orderId 写入 seckill:idem:{userId}:{key}（EX 24h）：扣减与幂等记录要么都在、
+// 要么都不在，不存在「扣了库存但重试查不到订单号」的中间态。
+// ARGV：voucherId, userId, orderId[, idemRedisKey, idemTTLSeconds]（后两个可选，不传就不做幂等）
 var seckillScript = redis.NewScript(`
 local voucherId = ARGV[1]
 local userId = ARGV[2]
+local idemKey = ARGV[4]
+if idemKey and idemKey ~= '' and redis.call('exists', idemKey) == 1 then return 5 end
 local stockKey = 'seckill:stock:' .. voucherId
 local orderKey = 'seckill:order:' .. voucherId
 local timeKey = 'seckill:time:' .. voucherId
@@ -65,6 +69,9 @@ if (redis.call('sismember', orderKey, userId) == 1) then return 2 end
 redis.call('incrby', stockKey, -1)
 redis.call('sadd', orderKey, userId)
 redis.call('zadd', 'seckill:outbox', now, ARGV[3] .. ':' .. userId .. ':' .. voucherId)
+if idemKey and idemKey ~= '' then
+    redis.call('set', idemKey, ARGV[3], 'EX', ARGV[5])
+end
 return 0`)
 
 // SeckillOrderMessage 主题 seckill.orders，key = userId（同一用户进同一分区、串行消费）。字段与 Java 版一致。
@@ -110,6 +117,24 @@ func (s *seckillService) seckill(_ http.ResponseWriter, r *http.Request) (*commo
 		return nil, err
 	}
 	userID := web.CurrentUser(r).ID
+	// 幂等键（可选）：秒杀页每次提交生成一个 UUID，超时重试 / 连点 / 换网络重发复用同一个，放在
+	// Idempotency-Key（或 X-Idempotency-Key）请求头里。24h 内重放直接返回第一次成功时的订单号。
+	idemValue := r.Header.Get("Idempotency-Key")
+	if idemValue == "" {
+		idemValue = r.Header.Get("X-Idempotency-Key")
+	}
+	idemRedisKey := ""
+	if idemValue != "" {
+		if !validIdemKey(idemValue) {
+			return common.Fail("Idempotency-Key 只能是 1~64 位字母、数字、- 或 _"), nil
+		}
+		idemRedisKey = keys.SeckillIdemKey + strconv.FormatInt(userID, 10) + ":" + idemValue
+		// 重放走这里：先查一次比进 Lua 便宜，售罄后的重放也能拿到原来的订单号
+		if orderID, ok := s.lookupIdem(ctx, idemRedisKey); ok {
+			seckillRequests.WithLabelValues("idempotent_replay").Inc()
+			return common.OK(orderID), nil
+		}
+	}
 	// 售罄本地标记：刚确认卖完的券直接返回，不生成订单号、不执行 Lua（单券的 Lua 是单 key 热点）
 	if _, soldOut := s.soldOut.Get(voucherID); soldOut {
 		seckillRequests.WithLabelValues("sold_out_flag").Inc()
@@ -119,12 +144,24 @@ func (s *seckillService) seckill(_ http.ResponseWriter, r *http.Request) (*commo
 	if err != nil {
 		return nil, err
 	}
-	res, err := seckillScript.Run(ctx, s.rdb, nil, voucherID, userID, orderID).Int64()
+	args := []any{voucherID, userID, orderID}
+	if idemRedisKey != "" {
+		args = append(args, idemRedisKey, int(keys.SeckillIdemTTL.Seconds()))
+	}
+	res, err := seckillScript.Run(ctx, s.rdb, nil, args...).Int64()
 	if err != nil {
 		return nil, err
 	}
 	switch res {
 	case 0:
+	case 5:
+		// 并发的两个同 key 请求：另一个刚刚在 Lua 里成功并写入了订单号
+		if id, ok := s.lookupIdem(ctx, idemRedisKey); ok {
+			seckillRequests.WithLabelValues("idempotent_replay").Inc()
+			return common.OK(id), nil
+		}
+		seckillRequests.WithLabelValues("duplicate").Inc()
+		return common.Fail("请勿重复提交"), nil
 	case 1:
 		seckillRequests.WithLabelValues("sold_out").Inc()
 		s.soldOut.Put(voucherID, struct{}{})
@@ -155,6 +192,39 @@ func (s *seckillService) seckill(_ http.ResponseWriter, r *http.Request) (*commo
 	span.End()
 	// 立即返回订单 id，前端轮询 /voucher-order/status/{orderId}
 	return common.OK(orderID), nil
+}
+
+// validIdemKey 幂等键只允许 1~64 位字母、数字、-、_：拼接进 Redis key 前必须校验，避免客户端塞任意字符串。
+func validIdemKey(k string) bool {
+	if len(k) == 0 || len(k) > 64 {
+		return false
+	}
+	for i := 0; i < len(k); i++ {
+		c := k[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '-', c == '_':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// lookupIdem 查幂等键对应的订单号；不存在 / 值不是数字 / Redis 出错都按未命中处理。
+func (s *seckillService) lookupIdem(ctx context.Context, idemRedisKey string) (int64, bool) {
+	v, err := s.rdb.Get(ctx, idemRedisKey).Result()
+	if err != nil {
+		if !errors.Is(err, redis.Nil) {
+			slog.Warn("查询秒杀幂等键失败，按未命中处理", "err", err)
+		}
+		return 0, false
+	}
+	orderID, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		slog.Warn("秒杀幂等键的值不是订单号", "value", v, "err", err)
+		return 0, false
+	}
+	return orderID, true
 }
 
 func orderMessage(o order) kafka.Message {

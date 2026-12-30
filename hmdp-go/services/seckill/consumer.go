@@ -27,6 +27,9 @@ var (
 	ordersDuplicate = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "hmdp_seckill_orders_duplicate_total", Help: "重复投递被幂等跳过的订单消息数",
 	})
+	uniqueRejected = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "hmdp_seckill_unique_rejected_total", Help: "数据库唯一索引兜底拦截的重复订单数（同一用户对同一张券已有有效订单）",
+	})
 	batchFallback = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "hmdp_seckill_batch_fallback_total", Help: "批量落库失败、降级逐条处理的批次数",
 	})
@@ -218,6 +221,13 @@ func (c *orderConsumer) handleOne(ctx context.Context, m kafka.Message) error {
 	case errors.Is(err, errStockShort):
 		dbStockShort.Inc()
 		slog.ErrorContext(ctx, "DB 库存不足，跳过下单（需对账）", "voucherId", o.VoucherID, "orderId", o.ID)
+		return nil
+	case errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "uq_voucher_order_user_voucher":
+		// 「一人一单」数据库唯一索引兜底：Redis 的 seckill:order Set 丢写 / 被清后同一用户可以绕过 Lua，
+		// 这里拦住第二张有效订单（事务已回滚，库存扣减一并撤销）。Redis 多扣的 1 个库存由对账修正。
+		uniqueRejected.Inc()
+		slog.WarnContext(ctx, "数据库唯一索引拦截重复下单（Redis 一人一单失效），跳过该订单，Redis 库存由对账回补",
+			"orderId", o.ID, "userId", o.UserID, "voucherId", o.VoucherID)
 		return nil
 	case errors.As(err, &pgErr) && pgErr.Code == "23505":
 		// 主键冲突 = 重复投递，事务已回滚（库存扣减一并撤销）
