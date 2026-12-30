@@ -278,7 +278,8 @@ services:
       interval: 10s
       timeout: 3s
       retries: 12
-      test: ["CMD", "wget", "-qO-", "http://localhost:3000/login"]
+      # 用 127.0.0.1 而不是 localhost：Alpine 的 localhost 可能先解析到 ::1，而 Next standalone 绑定的是 0.0.0.0（仅 IPv4）
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/login"]
 
   # ---------- 入口 Nginx（Next.js 页面、/api 反代到网关、限流与图片） ----------
   # 8080：前端页面 + /api；8081：后端 API 直连入口（压测/Postman 用，不限流）
