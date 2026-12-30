@@ -1,7 +1,7 @@
 # sun_life（黑马点评 · Go 微服务 + Kafka 秒杀改造版）
 
 > 基于黑马程序员课程项目 **hm-dianping** 二次开发。后端已用 **Go 重写并按热点拆成 4 个微服务**（user / shop / blog / seckill），
-> nginx 做 API 网关；秒杀链路从 Redis Stream 升级为 **Kafka 异步下单**（`acks=all` + 手动提交位点 + 批量落库 + 重试 / 死信）；
+> 前面加一个 **Gin 写的独立 Go API 网关**（gateway），Web 端是 **Next.js + TypeScript**（`web/`）；秒杀链路从 Redis Stream 升级为 **Kafka 异步下单**（`acks=all` + 手动提交位点 + 批量落库 + 重试 / 死信）；
 > 补齐**多级缓存、布隆过滤器、TTL 抖动、点赞 BitMap、UV HyperLogLog、Feed 推拉结合**，以及**存储层高可用、监控告警、链路追踪与 CI**。
 > 本项目用于学习与简历展示，**非独立自研项目**，改造与新增部分为本人独立完成。
 >
@@ -28,8 +28,9 @@
 
 | 分类 | 技术 | 用途 |
 | --- | --- | --- |
-| 语言 / 框架 | Go 1.23，标准库 `net/http`（1.22+ 路由模式） | 4 个无状态微服务，可各自多副本 |
-| 网关 | nginx | 前端静态页 + 按路径前缀路由到各服务、副本间负载均衡、秒杀接口按 IP 限流（20r/s） |
+| 语言 / 框架 | Go 1.23：标准库 `net/http`（1.22+ 路由模式）写 4 个微服务；`Gin` 写独立 API 网关 | 4 个无状态微服务可各自多副本；网关统一入口 |
+| 网关 | **Go API 网关**（`hmdp-go/services/gateway`，Gin）：按路径第一段路由到各服务、去掉 `/api` 前缀、未知路径 404 JSON、后端不可达 502/504 JSON、自身指标；**nginx** 为入口：同源托管 Next.js 页面、`/api` 反代到网关、秒杀接口按 IP 限流（20r/s） | `deploy/frontend/nginx.conf` 不再维护后端路由表 |
+| 前端 | **Next.js 15（App Router）+ TypeScript**（`web/`） | 登录、店铺、笔记、Feed（滚动游标分页）、秒杀页（服务器时间倒计时 + 轮询订单状态 + `Idempotency-Key` 幂等提交） |
 | 数据库 | PostgreSQL 16 + pgx v5 | 业务数据（2026-11 由 MySQL 8 迁移）；高可用模式下主从自动切换 |
 | 缓存 | Redis 7 + go-redis v9 | 缓存、布隆过滤器、BitMap、HyperLogLog、GEO、ZSet Feed、库存与 Lua 扣减；高可用模式下哨兵 |
 | 本地缓存 | golang-lru + Redis Pub/Sub 失效广播 | 登录态、店铺详情、热门笔记、售罄标记的进程内一级缓存 |
@@ -43,7 +44,9 @@
 
 ```mermaid
 flowchart LR
-    C[浏览器 / JMeter] --> GW[nginx 网关<br/>:8080 页面 + /api<br/>:8081 API]
+    C[浏览器 / JMeter] --> N[nginx 入口<br/>:8080 页面 + /api<br/>:8081 API 直连]
+    N -->|页面| W[Next.js web :3000]
+    N -->|/api/**| GW[Go API 网关 gateway :8090<br/>Gin 反向代理]
     GW -->|/user/**| U[user-service :8091]
     GW -->|/shop/** /shop-type/**| S[shop-service :8092]
     GW -->|/blog/** /follow/** /upload/**| B[blog-service :8093]
@@ -60,7 +63,7 @@ flowchart LR
 | 服务 | 热点 | 关键实现 |
 | --- | --- | --- |
 | **user-service** | 每个请求都要的登录态 | 验证码登录（手机号 / IP 限流）、token 登录态、BitMap 签到、`/internal/users` 批量查询 |
-| **shop-service** | 首页 / 详情页读流量 | 本地缓存 → 布隆过滤器 → Redis 互斥重建 → DB 并发闸；GEO 附近商铺；更新时广播失效 |
+| **shop-service** | 首页 / 详情页读流量 | 本地 LRU（expirable）→ 布隆过滤器 → Redis → SET NX 互斥重建 → DB 并发闸（800ms 超时）→ PostgreSQL；GEO 附近商铺；更新时广播失效 |
 | **blog-service** | 笔记列表、点赞、关注 Feed | 点赞 Lua + 异步批量回写；Feed 推拉结合（大 V 发件箱）+ Kafka 分发；UV HyperLogLog；图片上传 |
 | **seckill-service** | 秒杀瞬时写流量 | Lua 原子扣减 + 售罄本地标记；本地发号；Kafka 异步下单；超时关单 |
 
@@ -131,10 +134,10 @@ sequenceDiagram
 | 问题 | 方案 |
 | --- | --- |
 | **穿透** | Redis BitMap 布隆过滤器前置拦截（设计容量默认 100 万、误判率 1%，均可配置；启动分批预热、定时增量同步）；空值缓存兜底。`/shop/999999` 不查 Redis 也不打数据库 |
-| **击穿** | Redis `SET NX` 互斥重建：只有拿到锁的请求回源，其余每 50ms 重查缓存 |
+| **击穿** | Redis `SET NX` 互斥重建（`pkg/redislock`）：只有拿到锁的请求回源，其余每 50ms 重查缓存；锁带看门狗续期 |
 | **雪崩** | 所有 TTL 叠加 **±10% 随机抖动** |
 | **过载** | 回源 DB 入口加并发闸，拿不到许可立即返回 503，而不是一起排队等连接超时 |
-| **多级缓存** | 进程内 LRU 一级缓存 + Redis 二级；更新店铺时先写库再删缓存，并经 Pub/Sub 让所有副本删本地缓存 |
+| **多级缓存** | 进程内 LRU（`golang-lru/v2/expirable`，带 TTL）+ Redis 二级；更新店铺时先写库再删缓存，并经 Pub/Sub 让所有副本删本地缓存 |
 
 ### 4.3 点赞 BitMap、UV HyperLogLog 与 Feed
 
@@ -158,8 +161,13 @@ sequenceDiagram
 
 - **登录**：短信验证码（Redis 存储，日志打印）+ token 会话 + 自动续期；
 - **附近商铺**：Redis GEO 按距离检索；**签到**：BitMap 按月聚合；
-- **分布式锁**：`SET NX` + 续期 + Lua 校验持有者释放（`pkg/redislock`）；`perf/lock-failover-demo.ps1` 复现「主从切换后锁丢失」，
-  所以关键路径以「Redis 锁 + 数据库唯一约束」双层兜底。
+- **分布式锁**（`pkg/redislock`，go-redis 实现）：`SET NX` + 过期时间 + Lua 校验持有者释放；`ReentrantLock` 可重入（Hash 存 owner + 重入计数，释放 count 次才删 key）+
+  看门狗续期（每 ttl/3 校验 owner 后 PEXPIRE）；`perf/lock-failover-demo.ps1` 复现「主从切换后锁丢失」，
+  所以「一人一单」以「Redis Set + 数据库部分唯一索引 `uq_voucher_order_user_voucher`」双层兜底；
+- **秒杀幂等提交**：`POST /voucher-order/seckill/{id}` 支持 `Idempotency-Key` 请求头（秒杀页每次提交生成 UUID，重试复用），
+  Lua 里原子写入 `seckill:idem:{userId}:{key}` → 订单号（24h），重放直接返回同一订单号，不重复扣库存；
+  `GET /voucher-order/status/{orderId}` 供页面轮询（0 排队中 / 1 待支付 / -1 失败…）；
+- **pprof**：各服务管理端口（909x）暴露 `/debug/pprof/*`（`PPROF_ENABLED=false` 可关），用于定位热点。
 
 ---
 
@@ -325,7 +333,9 @@ deploy\stop.bat            # 或 sh deploy/stop.sh；数据卷保留
 | `redis` | redis:7.2 | 缓存 / 布隆过滤器 / 位图 / HLL / 锁 / 库存 |
 | `kafka` | apache/kafka:3.7.0 | KRaft 单节点 |
 | `user-service` / `shop-service` / `blog-service` / `seckill-service` | 本地构建（`hmdp-go/Dockerfile`） | 无状态，可 `--scale <服务>=N` 多副本 |
-| `frontend` | 本地构建（nginx:1.18-alpine） | 前端静态页 + API 网关 |
+| `gateway` | 本地构建（`hmdp-go/Dockerfile`，`SERVICE=gateway`） | Go API 网关（Gin）：`/api/**` 与 8081 直连入口的同一出口 |
+| `web` | 本地构建（`web/Dockerfile`，node:22-alpine） | Next.js 前端（standalone 输出），同源调用 `/api/**` |
+| `frontend` | 本地构建（nginx:1.18-alpine） | 入口 Nginx：Next.js 页面 + `/api` 反代到网关 + 限流 + 图片 |
 
 - **前端页面**：`http://localhost:8080`（登录、秒杀均可在页面操作）；**API**：`http://localhost:8081`；
 - 宿主端口默认避开本机冲突（PostgreSQL 5433、Redis 6380、Kafka 9092），在 `deploy/.env` 修改；
@@ -394,7 +404,7 @@ jmeter -n -t perf/seckill-bench.jmx -JTHREADS=500 -JTOKEN_FILE=./token.txt -JSER
 sun_life/
 ├── hmdp-go/                 Go 微服务（一个 module）
 │   ├── pkg/                 公共库：配置、DB/Redis（含哨兵 / 多主机）、本地缓存与失效广播、分布式锁、Kafka、HTTP 层、指标、追踪
-│   ├── services/            user / shop / blog / seckill 四个服务，migrate 迁移任务
+│   ├── services/            user / shop / blog / seckill 四个服务 + gateway（Gin API 网关）+ migrate 迁移任务
 │   ├── migrations/          goose 迁移（基线建表）与 seed/demo.sql 演示数据
 │   └── scripts/             smoke_test.py（端到端冒烟）、check_rules.py（告警规则与指标一致性）
 ├── deploy/
@@ -402,9 +412,10 @@ sun_life/
 │   ├── backup/              WAL-G 镜像、备份 sidecar、PITR 恢复脚本与演练
 │   ├── drills/              秒杀一致性演练、可观测与降级演练
 │   ├── logging/             Loki / Promtail 配置
-│   ├── frontend/            前端静态页与 nginx 网关配置
+│   ├── frontend/            入口 nginx 配置（Next.js 页面 + /api 反代到网关）与旧版静态页
 │   ├── ha/                  哨兵 / PG 主从脚本、故障演练 failover_drill.py
 │   └── monitoring/          Prometheus 配置与告警规则、Alertmanager 与 IM 适配器、Grafana 看板与数据源、exporter 配置
+├── web/                     Next.js 15 + TypeScript 前端（登录 / 店铺 / 笔记 / Feed / 秒杀）
 ├── perf/                    JMeter 脚本、token 生成、锁失效演示；baseline/ 为容量基线工具与结果摘要
 ├── docs/                    设计、实测、演练、问题记录与接口文档（索引见 docs/README.md）
 ├── plan/                    各阶段技术方案

@@ -1,4 +1,4 @@
-# sun_life Go 微服务镜像（四个服务共用，构建参数 SERVICE 选择 user / shop / blog / seckill）
+# sun_life Go 镜像（四个微服务 + API 网关共用，构建参数 SERVICE 选择 user / shop / blog / seckill / gateway）
 # 构建上下文：hmdp-go/
 #   docker build --build-arg SERVICE=shop -t hmdp-shop-service hmdp-go
 

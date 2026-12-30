@@ -139,7 +139,7 @@ services:
 
   # ---------- 应用：4 个 Go 微服务（hmdp-go/） ----------
   # 无状态、可各自水平扩展，例如只扩秒杀：docker compose -f deploy/docker-compose.yml up -d --scale seckill-service=3
-  # 不设 container_name、不映射宿主端口，统一由 gateway(nginx) 按路径前缀路由并负载均衡
+  # 不设 container_name、不映射宿主端口，统一由 gateway（services/gateway，Gin 网关）按路径前缀路由并负载均衡
   #   user-service    :8091  /user/**                      登录、用户信息、签到
   #   shop-service    :8092  /shop/**、/shop-type/**        商铺详情（多级缓存 + 布隆）、附近商铺、类型
   #   blog-service    :8093  /blog/**、/follow/**、/upload/** 笔记、点赞、关注、Feed、图片上传
@@ -240,9 +240,49 @@ services:
       <<: *go-health
       test: ["CMD", "wget", "-qO-", "http://localhost:9094/actuator/health"]
 
-  # ---------- 前端 + 网关（静态页、/api 反向代理、后端负载均衡与限流） ----------
-  # 8080：前端页面（/api 前缀转发到后端）；8081：后端 API 直连入口（压测/Postman 用，同样负载均衡）
-  # 扩缩容任一服务后需执行：docker compose -f deploy/docker-compose.yml restart frontend（重新解析副本 IP）
+  # ---------- API 网关（Gin，hmdp-go/services/gateway）：全站唯一 API 入口 ----------
+  # Nginx 的 /api/**（8080）与直连入口 /（8081）都反代到这里；网关剥掉 /api 前缀后按路径第一段路由到
+  # 上面四个服务，未知路径返回 404 JSON、后端不可达返回 502 / 504 JSON，并导出自己的请求指标
+  gateway:
+    restart: unless-stopped
+    build:
+      context: ../hmdp-go
+      args: { SERVICE: gateway, GOPROXY: "${GOPROXY:-https://goproxy.cn,direct}" }
+    expose: ["8090", "9090"]
+    environment:
+      HTTP_ADDR: ":8090"
+      MGMT_ADDR: ":9090"
+      USER_SERVICE_URL: "http://user-service:8091"
+      SHOP_SERVICE_URL: "http://shop-service:8092"
+      BLOG_SERVICE_URL: "http://blog-service:8093"
+      SECKILL_SERVICE_URL: "http://seckill-service:8094"
+    healthcheck:
+      <<: *go-health
+      test: ["CMD", "wget", "-qO-", "http://localhost:9090/actuator/health"]
+    depends_on:
+      user-service: { condition: service_healthy }
+      shop-service: { condition: service_healthy }
+      blog-service: { condition: service_healthy }
+      seckill-service: { condition: service_healthy }
+
+  # ---------- Next.js Web 端（../web，App Router + TypeScript） ----------
+  # 登录、店铺、笔记、Feed、秒杀页；浏览器同源调用 /api/**（Nginx → 网关），页面本身不直连后端
+  web:
+    restart: unless-stopped
+    build:
+      context: ../web
+    expose: ["3000"]
+    environment:
+      TZ: Asia/Shanghai
+    healthcheck:
+      interval: 10s
+      timeout: 3s
+      retries: 12
+      test: ["CMD", "wget", "-qO-", "http://localhost:3000/login"]
+
+  # ---------- 入口 Nginx（Next.js 页面、/api 反代到网关、限流与图片） ----------
+  # 8080：前端页面 + /api；8081：后端 API 直连入口（压测/Postman 用，不限流）
+  # 扩缩容任一后端服务后需执行：docker compose -f deploy/docker-compose.yml restart gateway（重新解析副本 IP）
   frontend:
     restart: unless-stopped
     build:
@@ -254,10 +294,8 @@ services:
     volumes:
       - upload-data:/usr/share/nginx/upload/imgs/blogs:ro
     depends_on:
-      user-service: { condition: service_healthy }
-      shop-service: { condition: service_healthy }
-      blog-service: { condition: service_healthy }
-      seckill-service: { condition: service_healthy }
+      gateway: { condition: service_healthy }
+      web: { condition: service_healthy }
 
 volumes:
   postgres-data:

@@ -1,12 +1,14 @@
 # hmdp-go：sun_life 的 Go 微服务版
 
-原 Spring Boot 单体（`src/`，Java 21）按热点业务拆成 **4 个 Go 微服务**，对外接口、Redis key、Kafka 主题与消息格式、数据库表结构全部保持不变：前端页面、JMeter 压测脚本、Postman 集合不用改，Java 版写进 Redis 的登录态 / 库存 / Feed / 布隆位图也能直接沿用。
+原 Spring Boot 单体（`src/`，Java 21）按热点业务拆成 **4 个 Go 微服务** + 一个独立的 **Go API 网关**（`services/gateway`，Gin），对外接口、Redis key、Kafka 主题与消息格式、数据库表结构全部保持不变：前端页面、JMeter 压测脚本、Postman 集合不用改，Java 版写进 Redis 的登录态 / 库存 / Feed / 布隆位图也能直接沿用。
 
 ## 架构
 
 ```mermaid
 flowchart LR
-    C[浏览器 / JMeter] --> GW[nginx 网关<br/>:8080 页面 + /api<br/>:8081 API 直连]
+    C[浏览器 / JMeter] --> N[nginx 入口<br/>:8080 页面 + /api<br/>:8081 API 直连]
+    N -->|页面| W[Next.js web :3000]
+    N -->|/api/**| GW[Go API 网关 gateway :8090（Gin）]
     GW -->|/user/**| U[user-service :8091]
     GW -->|/shop/** /shop-type/**| S[shop-service :8092]
     GW -->|/blog/** /follow/** /upload/**| B[blog-service :8093]
@@ -23,7 +25,8 @@ flowchart LR
 | 服务 | 热点 | 拥有的表 | 关键实现 |
 | --- | --- | --- | --- |
 | **user-service** | 每个请求都要的登录态 | tb_user、tb_user_info | 验证码登录（手机号 / IP 限流）、token 登录态 hash、BitMap 签到、`/internal/users` 批量查询 |
-| **shop-service** | 首页 / 详情页读流量（读多写少） | tb_shop、tb_shop_type | 本地缓存 → 布隆过滤器 → Redis 互斥重建 → DB 并发闸；GEO 附近商铺；更新时广播失效 |
+| **gateway** | 所有 API 请求的入口（无状态） | — | Gin 反向代理：按路径第一段路由到四个服务、剥掉 `/api` 前缀、未知路径 404 JSON、后端不可达 502/504 JSON、连接池 keepalive、`hmdp_gateway_requests_seconds` 指标 |
+| **shop-service** | 首页 / 详情页读流量（读多写少） | tb_shop、tb_shop_type | 本地 LRU（expirable）→ 布隆过滤器 → Redis → SET NX 互斥重建 → DB 并发闸（800ms 超时）→ PostgreSQL；GEO 附近商铺；更新时广播失效 |
 | **blog-service** | 笔记列表、点赞、关注 Feed | tb_blog、tb_blog_comments、tb_follow | 点赞 Lua + 异步批量回写；Feed 推拉结合（大 V 发件箱）+ Kafka 分发；摘要两级缓存；UV HyperLogLog；图片上传 |
 | **seckill-service** | 秒杀瞬时写流量 | tb_voucher、tb_seckill_voucher、tb_voucher_order | Lua 原子扣减 + 售罄本地标记；本地发号；Kafka 异步下单（批量落库 → 逐条降级 → 重试 → DLT）；超时关单 |
 
@@ -40,23 +43,23 @@ flowchart LR
 ```
 hmdp-go/
 ├── go.mod                 一个 module，4 个服务共用 pkg/
-├── Dockerfile             多阶段构建，--build-arg SERVICE=user|shop|blog|seckill
+├── Dockerfile             多阶段构建，--build-arg SERVICE=user|shop|blog|seckill|gateway
 ├── pkg/
 │   ├── common/            Result 响应体、LocalTime（与 Jackson 的 LocalDateTime 格式一致）
 │   ├── config/            环境变量配置
 │   ├── infra/             PostgreSQL 连接池（多主机 DSN）、Redis 客户端（单机 / 哨兵）、DB 并发闸、存储不可用判定
 │   ├── keys/              Redis key 与 Kafka 主题（与 Java 版 RedisConstants / KafkaConstants 一致）
 │   ├── localcache/        进程内 TTL-LRU + Redis Pub/Sub 跨副本失效广播
-│   ├── redislock/         定时任务的分布式锁（SET NX + 续期 + Lua 释放）
+│   ├── redislock/         分布式锁：可重入锁（owner + 重入计数，Lua）+ 看门狗续期；定时任务的互斥锁
 │   ├── telemetry/         OpenTelemetry 初始化（OTLP 导出，未配置时 no-op）
 │   ├── kafkax/            建主题、生产者、消费组、批量拉取、trace 上下文随消息头传播
 │   └── web/               路由、统一错误映射（过载 / 存储切换 503）、登录态、Prometheus 指标、链路追踪、优雅停机
 ├── services/
-│   ├── user/  shop/  blog/  seckill/
+│   ├── user/  shop/  blog/  seckill/  gateway/（Gin API 网关）
 └── scripts/smoke_test.py  端到端冒烟测试（42 项，全部经网关）
 ```
 
-依赖：pgx v5、go-redis v9、segmentio/kafka-go、prometheus/client_golang、hashicorp/golang-lru、OpenTelemetry（otelhttp / otelpgx / redisotel）。HTTP 路由用标准库（Go 1.22+ 的 `"GET /shop/{id}"` 模式）。
+依赖：pgx v5、go-redis v9、segmentio/kafka-go、prometheus/client_golang、hashicorp/golang-lru、gin（仅网关）、OpenTelemetry（otelhttp / otelpgx / redisotel）。业务服务 HTTP 路由用标准库（Go 1.22+ 的 `"GET /shop/{id}"` 模式），网关用 Gin。
 
 ## 运行
 

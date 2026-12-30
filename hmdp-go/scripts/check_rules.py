@@ -29,7 +29,7 @@ DASHBOARDS_DIR = ROOT / "deploy/monitoring/grafana/dashboards"
 COMPOSE_FILE = ROOT / "deploy/docker-compose.yml"
 
 # compose 服务名 → 管理端口（与 deploy/docker-compose.yml 的 MGMT_ADDR 一致）
-SERVICES = {"user-service": 9091, "shop-service": 9092, "blog-service": 9093, "seckill-service": 9094}
+SERVICES = {"user-service": 9091, "shop-service": 9092, "blog-service": 9093, "seckill-service": 9094, "gateway": 9090}
 
 APP_METRIC = re.compile(r"\b((?:hmdp|http_server|go|process|jvm|hikaricp|tomcat|lettuce|cache)_[a-zA-Z0-9_]+)\b")
 
