@@ -226,6 +226,10 @@ services:
       MGMT_ADDR: ":9094"
       # 秒杀售罄本地标记；false = 售罄后每个请求仍执行 Lua
       SECKILL_SOLDOUT_FLAG: "${SECKILL_SOLDOUT_FLAG:-true}"
+      # 秒杀下单令牌桶限流（按用户，多副本共享 Redis 桶）：容量 = 可突发请求数，每秒补充令牌数。
+      # 容量 <= 0 关闭限流；压测从 8081 用同一用户反复请求时设 SECKILL_RATE_LIMIT_CAPACITY=0
+      SECKILL_RATE_LIMIT_CAPACITY: "${SECKILL_RATE_LIMIT_CAPACITY:-5}"
+      SECKILL_RATE_LIMIT_REFILL_PER_SECOND: "${SECKILL_RATE_LIMIT_REFILL_PER_SECOND:-2}"
       # 订单号生成：local = 本地发号；redis = 每个订单号一次 Redis INCR
       ORDER_ID_MODE: "${ORDER_ID_MODE:-local}"
       # outbox：写入超过 RESEND_AFTER 仍未确认的订单消息由 relay 重发，超过 GIVEUP 作废并回补库存

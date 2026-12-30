@@ -15,6 +15,7 @@ import (
 	"hmdp/pkg/kafkax"
 	"hmdp/pkg/keys"
 	"hmdp/pkg/localcache"
+	"hmdp/pkg/ratelimit"
 	"hmdp/pkg/redislock"
 	"hmdp/pkg/telemetry"
 	"hmdp/pkg/web"
@@ -72,6 +73,18 @@ func run() error {
 			GiveUp:      config.Seconds("SECKILL_OUTBOX_GIVEUP_SECONDS", 300),
 			Batch:       config.Int("SECKILL_OUTBOX_BATCH", 500),
 		},
+		// 令牌桶限流：每个用户一个桶，容量 5（可连点 5 次）/ 每秒补 2 个；容量 <= 0 关闭（压测时用）
+		limiter: ratelimit.NewTokenBucket(rdb,
+			config.Int("SECKILL_RATE_LIMIT_CAPACITY", 5),
+			config.Int("SECKILL_RATE_LIMIT_REFILL_PER_SECOND", 2),
+		),
+	}
+	if svc.limiter != nil {
+		slog.Info("秒杀令牌桶限流已开启",
+			"capacity", config.Int("SECKILL_RATE_LIMIT_CAPACITY", 5),
+			"refillPerSecond", config.Int("SECKILL_RATE_LIMIT_REFILL_PER_SECOND", 2))
+	} else {
+		slog.Warn("秒杀令牌桶限流已关闭（SECKILL_RATE_LIMIT_CAPACITY / SECKILL_RATE_LIMIT_REFILL_PER_SECOND <= 0）")
 	}
 	// 故障注入只在演练环境生效，避免误配到生产
 	if config.Str("HMDP_ENV", "") == "drill" {

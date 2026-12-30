@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -33,6 +34,22 @@ func (e *BadRequestError) Error() string { return e.Msg }
 
 func BadRequest(format string, args ...any) error {
 	return &BadRequestError{Msg: fmt.Sprintf(format, args...)}
+}
+
+// RateLimitedError 触发限流：writeError 返回 HTTP 429 + Retry-After（秒），响应体仍是统一的 Result。
+type RateLimitedError struct {
+	Msg        string
+	RetryAfter time.Duration
+}
+
+func (e *RateLimitedError) Error() string { return e.Msg }
+
+// RateLimited 构造 429 错误；msg 为空时用默认文案，retryAfter 不足 1 秒按 1 秒下发。
+func RateLimited(retryAfter time.Duration, msg string) error {
+	if msg == "" {
+		msg = "操作过于频繁，请稍后再试"
+	}
+	return &RateLimitedError{Msg: msg, RetryAfter: retryAfter}
 }
 
 // Router 包装 http.ServeMux（Go 1.22+ 支持 "METHOD /path/{param}" 路由）。
@@ -97,9 +114,18 @@ func init() {
 
 func writeError(w http.ResponseWriter, r *http.Request, err error) {
 	var bad *BadRequestError
+	var limited *RateLimitedError
 	switch {
 	case errors.As(err, &bad):
 		WriteJSON(w, http.StatusBadRequest, common.Fail(bad.Msg))
+	case errors.As(err, &limited):
+		// 限流是正常业务结果，不打错误日志；Retry-After 让客户端知道多久后可以重试
+		secs := int(math.Ceil(limited.RetryAfter.Seconds()))
+		if secs < 1 {
+			secs = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(secs))
+		WriteJSON(w, http.StatusTooManyRequests, common.Fail(limited.Msg))
 	case errors.Is(err, infra.ErrBusy):
 		busy(w, "db_gate")
 	case isOverload(err):

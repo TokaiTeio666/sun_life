@@ -21,12 +21,13 @@ import (
 	"hmdp/pkg/kafkax"
 	"hmdp/pkg/keys"
 	"hmdp/pkg/localcache"
+	"hmdp/pkg/ratelimit"
 	"hmdp/pkg/web"
 )
 
 var (
 	seckillRequests = promauto.NewCounterVec(prometheus.CounterOpts{
-		Name: "hmdp_seckill_requests_total", Help: "秒杀请求结果（success / sold_out / duplicate / not_started / ended / sold_out_flag / idempotent_replay）",
+		Name: "hmdp_seckill_requests_total", Help: "秒杀请求结果（success / sold_out / duplicate / not_started / ended / sold_out_flag / idempotent_replay / rate_limited）",
 	}, []string{"result"})
 	sendFailures = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "hmdp_seckill_send_failure_total", Help: "订单消息异步发送失败次数（不回滚，条目留在 outbox 由 relay 重发）",
@@ -35,7 +36,7 @@ var (
 
 // 预热带 label 的指标：没出现过的结果也导出 0 值，告警规则与看板才查得到。
 func init() {
-	for _, r := range []string{"success", "sold_out", "duplicate", "not_started", "ended", "sold_out_flag", "idempotent_replay"} {
+	for _, r := range []string{"success", "sold_out", "duplicate", "not_started", "ended", "sold_out_flag", "idempotent_replay", "rate_limited"} {
 		seckillRequests.WithLabelValues(r)
 	}
 }
@@ -90,6 +91,8 @@ type seckillService struct {
 	writer  *kafka.Writer
 	soldOut *localcache.Cache[int64, struct{}]
 	outbox  outboxConfig
+	// limiter 秒杀下单令牌桶（按用户，多副本共享 Redis 桶）；nil = 关闭限流
+	limiter *ratelimit.TokenBucket
 	// faultExitBeforeSend 故障注入：Lua 成功后按该概率直接退出进程（只在 HMDP_ENV=drill 时非 0）
 	faultExitBeforeSend float64
 }
@@ -117,6 +120,15 @@ func (s *seckillService) seckill(_ http.ResponseWriter, r *http.Request) (*commo
 		return nil, err
 	}
 	userID := web.CurrentUser(r).ID
+	// 令牌桶限流：每个用户一个桶（容量 / 每秒补充数见 SECKILL_RATE_LIMIT_*），挡连点与脚本刷单。
+	// 放在最前面：被限流的请求不生成订单号、不查幂等键、不碰秒杀 Lua。限流器本身出错时放行，
+	// 由后面的 Lua 暴露 Redis 故障（限流器与秒杀用同一个 Redis，不会出现限流挂了秒杀却能跑的情况）。
+	if d, err := s.limiter.Allow(ctx, keys.SeckillRateLimitKey+strconv.FormatInt(userID, 10)); err != nil {
+		slog.WarnContext(ctx, "秒杀令牌桶限流器异常，本次放行", "err", err)
+	} else if !d.Allowed {
+		seckillRequests.WithLabelValues("rate_limited").Inc()
+		return nil, web.RateLimited(d.RetryAfter, "操作过于频繁，请稍后再试")
+	}
 	// 幂等键（可选）：秒杀页每次提交生成一个 UUID，超时重试 / 连点 / 换网络重发复用同一个，放在
 	// Idempotency-Key（或 X-Idempotency-Key）请求头里。24h 内重放直接返回第一次成功时的订单号。
 	idemValue := r.Header.Get("Idempotency-Key")

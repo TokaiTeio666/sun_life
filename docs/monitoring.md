@@ -61,7 +61,7 @@ docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.monitoring.
 
 | 指标 | 类型 | 含义 |
 | --- | --- | --- |
-| `hmdp_seckill_requests_total{result}` | counter | 秒杀请求结果：success / sold_out / duplicate / not_started / ended / `sold_out_flag`（被售罄本地标记直接拒绝，未执行 Lua）/ `idempotent_replay`（带 `Idempotency-Key` 的重放：直接返回第一次成功时的订单号，不再执行 Lua） |
+| `hmdp_seckill_requests_total{result}` | counter | 秒杀请求结果：success / sold_out / duplicate / not_started / ended / `sold_out_flag`（被售罄本地标记直接拒绝，未执行 Lua）/ `idempotent_replay`（带 `Idempotency-Key` 的重放：直接返回第一次成功时的订单号，不再执行 Lua）/ `rate_limited`（被按用户令牌桶限流拒绝，返回 HTTP 429） |
 | `hmdp_seckill_send_failure_total` | counter | 订单消息异步投递失败次数；不再回滚库存，条目留在 outbox 由 relay 重发 |
 | `hmdp_seckill_outbox_size` / `hmdp_seckill_outbox_oldest_seconds` | gauge | outbox 中未确认投递的订单数 / 最老条目的年龄（每个副本独立计算同一个值） |
 | `hmdp_seckill_outbox_resent_total{result}` | counter | relay 重发结果：ok / failed |

@@ -167,6 +167,10 @@ sequenceDiagram
 - **秒杀幂等提交**：`POST /voucher-order/seckill/{id}` 支持 `Idempotency-Key` 请求头（秒杀页每次提交生成 UUID，重试复用），
   Lua 里原子写入 `seckill:idem:{userId}:{key}` → 订单号（24h），重放直接返回同一订单号，不重复扣库存；
   `GET /voucher-order/status/{orderId}` 供页面轮询（0 排队中 / 1 待支付 / -1 失败…）；
+- **秒杀令牌桶限流**（`pkg/ratelimit`，Lua + Redis，多副本共享）：`POST /voucher-order/seckill/{id}` 按用户限流，
+  每个用户一个桶（默认容量 5 个令牌、每秒补 2 个，`SECKILL_RATE_LIMIT_CAPACITY` / `SECKILL_RATE_LIMIT_REFILL_PER_SECOND` 可调，容量 <= 0 关闭）；
+  超额返回 HTTP 429 + `Retry-After`（秒）+ `{"success":false,"errorMsg":"操作过于频繁，请稍后再试"}`，计入 `hmdp_seckill_requests_total{result="rate_limited"}`。
+  与 nginx 的 IP 限流（20r/s）构成两层：nginx 挡单 IP 洪峰，应用层令牌桶按账号挡连点 / 脚本刷单，多副本共享同一桶；
 - **pprof**：各服务管理端口（909x）暴露 `/debug/pprof/*`（`PPROF_ENABLED=false` 可关），用于定位热点。
 
 ---
@@ -434,7 +438,7 @@ sun_life/
 - [x] 日志聚合（Loki，按 traceId 串起请求与异步落库）、Alertmanager 分级告警到 IM + runbook、blog → user 熔断降级；
 - [ ] HA 编排的 PG 主从尚未接入 WAL-G 归档（见 [docs/backup-restore.md](docs/backup-restore.md)）；
 - [ ] PG 仲裁为单点脚本，生产应换 Patroni + etcd 或云数据库；
-- [ ] 支付、短信为模拟实现；应用层全局限流未接入（已有网关限流与 DB 并发闸）；
+- [ ] 支付、短信为模拟实现；应用层限流目前只有秒杀接口的按用户令牌桶，其余接口未接入（已有 nginx IP 限流与 DB 并发闸）；
 - [ ] govulncheck 报告的 Go 标准库 / 依赖漏洞待升级 Go 版本后处理（CI 中暂不阻断）。
 
 > 与生产级的完整差距分级和补齐路线见 [docs/production-gap.md](docs/production-gap.md)，P0 / P1 落地方案见 [plan/production-readiness-plan.md](plan/production-readiness-plan.md)。
