@@ -1,188 +1,141 @@
 "use client";
 
-import Link from "next/link";
-import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { ApiError, api } from "@/lib/api";
-import type { Shop, ShopType } from "@/lib/types";
-import { firstImage, yuan } from "@/lib/types";
+import { useCallback, useEffect, useRef, useState, type UIEvent } from "react";
+import { useRouter } from "next/navigation";
+import FootBar from "@/components/FootBar";
+import LikeIcon from "@/components/LikeIcon";
+import { api } from "@/lib/api";
+import { firstImage, typeIconSrc } from "@/lib/format";
+import { message } from "@/lib/message";
+import type { Blog, ShopType } from "@/lib/types";
+import "@/styles/page-index.css";
 
-function errMsg(e: unknown): string {
-  return e instanceof ApiError ? e.message : "加载失败，请稍后重试";
+interface HotBlog extends Blog {
+  /** 列表封面：images 的第一张 */
+  img: string;
 }
 
-/** 首页：商铺类型 + 按类型分页 / 按名称搜索（GET /shop-type/list、/shop/of/type、/shop/of/name） */
-export default function HomePage() {
+/**
+ * 首页（对应旧静态页 index.html）：
+ * 顶部搜索栏 → 商铺类型宫格（/shop-type/list）→ 热门探店笔记两列瀑布（/blog/hot 分页，滚动到底加载下一页）→ 底部导航。
+ */
+export default function IndexPage() {
+  const router = useRouter();
   const [types, setTypes] = useState<ShopType[]>([]);
-  const [activeType, setActiveType] = useState<number | null>(null);
-  const [keyword, setKeyword] = useState(""); // 已提交的搜索词
-  const [input, setInput] = useState("");
-  const [shops, setShops] = useState<Shop[]>([]);
-  const [page, setPage] = useState(1);
-  const [loading, setLoading] = useState(false);
-  const [loadingMore, setLoadingMore] = useState(false);
-  const [noMore, setNoMore] = useState(false);
-  const [error, setError] = useState("");
+  const [blogs, setBlogs] = useState<HotBlog[]>([]);
 
-  useEffect(() => {
-    let alive = true;
-    api<ShopType[]>("/shop-type/list")
-      .then((res) => {
-        if (!alive) return;
-        if (res.success && res.data && res.data.length > 0) {
-          setTypes(res.data);
-          setActiveType((cur) => cur ?? res.data![0].id);
-        } else if (!res.success) {
-          setError(res.errorMsg ?? "加载商铺类型失败");
-        }
+  const currentRef = useRef(1);
+  const loadingRef = useRef(false);
+  const reachBottomRef = useRef(false);
+  const noMoreRef = useRef(false);
+
+  const queryHotBlogs = useCallback(() => {
+    if (loadingRef.current || noMoreRef.current) return;
+    loadingRef.current = true;
+    api<Blog[]>("/blog/hot", { params: { current: currentRef.current } })
+      .then((list) => {
+        const rows = (list ?? []).map((b) => ({ ...b, img: firstImage(b.images) }));
+        if (rows.length === 0) noMoreRef.current = true;
+        setBlogs((prev) => prev.concat(rows));
       })
-      .catch((e) => {
-        if (alive) setError(errMsg(e));
+      .catch((e) => message.error(e instanceof Error ? e.message : e))
+      .finally(() => {
+        loadingRef.current = false;
       });
-    return () => {
-      alive = false;
-    };
   }, []);
 
-  // 搜索词优先：按名称分页；否则按当前类型分页
-  const query = useCallback(
-    (p: number) => {
-      if (keyword !== "") return api<Shop[]>(`/shop/of/name?name=${encodeURIComponent(keyword)}&current=${p}`);
-      if (activeType === null) return Promise.resolve(null);
-      return api<Shop[]>(`/shop/of/type?typeId=${activeType}&current=${p}`);
-    },
-    [keyword, activeType],
-  );
-
   useEffect(() => {
-    let alive = true;
-    setLoading(true);
-    setError("");
-    query(1)
-      .then((res) => {
-        if (!alive || !res) return;
-        if (!res.success) {
-          setError(res.errorMsg ?? "加载失败");
-          setShops([]);
-          return;
-        }
-        setShops(res.data ?? []);
-        setPage(1);
-        setNoMore((res.data ?? []).length === 0);
-      })
-      .catch((e) => {
-        if (alive) setError(errMsg(e));
-      })
-      .finally(() => {
-        if (alive) setLoading(false);
-      });
-    return () => {
-      alive = false;
-    };
-  }, [query]);
+    api<ShopType[]>("/shop-type/list")
+      .then((data) => setTypes(data ?? []))
+      .catch((e) => message.error(e instanceof Error ? e.message : e));
+    queryHotBlogs();
+  }, [queryHotBlogs]);
 
-  const loadMore = async () => {
-    if (loadingMore) return;
-    setLoadingMore(true);
-    try {
-      const res = await query(page + 1);
-      if (!res) return;
-      if (!res.success) {
-        setError(res.errorMsg ?? "加载失败");
-        return;
+  const onScroll = (e: UIEvent<HTMLDivElement>) => {
+    const el = e.currentTarget;
+    const atBottom = el.scrollTop + el.offsetHeight + 1 >= el.scrollHeight;
+    if (atBottom && !reachBottomRef.current) {
+      reachBottomRef.current = true;
+      // 只有在真正会发请求时才推进页码，避免上一页在途时把 current 加空、永久跳页
+      if (!loadingRef.current && !noMoreRef.current) {
+        currentRef.current += 1;
+        queryHotBlogs();
       }
-      const more = res.data ?? [];
-      setShops((prev) => [...prev, ...more]);
-      setPage((p) => p + 1);
-      if (more.length === 0) setNoMore(true);
-    } catch (e) {
-      setError(errMsg(e));
-    } finally {
-      setLoadingMore(false);
+    } else if (!atBottom) {
+      reachBottomRef.current = false;
     }
   };
 
-  const pickType = (id: number) => {
-    setKeyword("");
-    setInput("");
-    setActiveType(id);
+  const addLike = (b: HotBlog) => {
+    api(`/blog/like/${b.id}`, { method: "PUT" })
+      .then(() => api<Blog>(`/blog/${b.id}`))
+      .then((fresh) => {
+        setBlogs((prev) =>
+          prev.map((x) => (x.id === b.id ? { ...x, liked: fresh.liked, isLike: fresh.isLike } : x)),
+        );
+      })
+      .catch((e) => message.error(e instanceof Error ? e.message : e));
   };
 
-  const search = (e: FormEvent) => {
-    e.preventDefault();
-    // keyword 变化会触发下面的 effect 重新加载第一页；清空搜索词则回到当前类型的列表
-    setKeyword(input.trim());
+  const toShopList = (t: ShopType) => {
+    router.push(`/shop-list?type=${t.id}&name=${encodeURIComponent(t.name ?? "")}`);
   };
 
   return (
-    <div>
-      <form className="row gap" onSubmit={search} style={{ marginBottom: 12 }}>
-        <input value={input} onChange={(e) => setInput(e.target.value)} placeholder="搜索店铺名称" />
-        <button className="btn primary" type="submit">
-          搜索
-        </button>
-        {keyword !== "" ? (
-          <button
-            className="btn"
-            type="button"
-            onClick={() => {
-              setInput("");
-              setKeyword("");
-            }}
-          >
-            清除搜索
-          </button>
-        ) : null}
-      </form>
+    <div className="pg-index">
+      <div className="search-bar">
+        <div className="city-btn">
+          杭州 <i className="el-icon-arrow-down" />
+        </div>
+        <div className="search-input">
+          <div className="el-input el-input--mini el-input--prefix">
+            <input type="text" autoComplete="off" placeholder="请输入商户名、地点" className="el-input__inner" />
+            <span className="el-input__prefix">
+              <i className="el-input__icon el-icon-search" />
+            </span>
+          </div>
+        </div>
+        <div className="header-icon" onClick={() => router.push("/info")}>
+          <i className="el-icon-user" />
+        </div>
+      </div>
 
-      <div className="tabs">
+      <div className="type-list">
         {types.map((t) => (
-          <button
-            key={t.id}
-            className={`tab${keyword === "" && activeType === t.id ? " active" : ""}`}
-            onClick={() => pickType(t.id)}
-          >
-            {t.name}
-          </button>
+          <div className="type-box" key={t.id} onClick={() => toShopList(t)}>
+            <div className="type-view">
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img src={typeIconSrc(t.icon)} alt="" />
+            </div>
+            <div className="type-text">{t.name}</div>
+          </div>
         ))}
       </div>
 
-      {error ? <div className="error">{error}</div> : null}
-      {loading ? <div className="muted">加载中…</div> : null}
-      {!loading && !error && shops.length === 0 ? <div className="muted">暂无店铺</div> : null}
-
-      {shops.map((s) => {
-        const img = firstImage(s.images);
-        return (
-          <Link key={s.id} href={`/shop/${s.id}`} className="card shop-card">
-            {img ? (
-              // 图片域名不固定，直接用原生 img 展示
-              // eslint-disable-next-line @next/next/no-img-element
-              <img className="thumb" src={img} alt={s.name} />
-            ) : null}
-            <div className="info">
-              <div>
-                <strong>{s.name}</strong> <span className="muted small">评分 {s.score}</span>
+      <div className="blog-list" onScroll={onScroll}>
+        {blogs.map((b) => (
+          <div className="blog-box" key={b.id}>
+            <div className="blog-img" onClick={() => router.push(`/blog/${b.id}`)}>
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img src={b.img} alt="" />
+            </div>
+            <div className="blog-title">{b.title}</div>
+            <div className="blog-foot">
+              <div className="blog-user-icon">
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img src={b.icon || "/imgs/icons/default-icon.png"} alt="" />
               </div>
-              <div className="muted small">
-                {s.area ? `${s.area} · ` : ""}
-                {s.address}
-              </div>
-              <div className="muted small">
-                人均 ¥{yuan(s.avgPrice)} · 已售 {s.sold}
-                {s.distance !== undefined ? ` · 距你 ${Math.round(s.distance)} 米` : ""}
+              <div className="blog-user-name">{b.name}</div>
+              <div className="blog-liked" onClick={() => addLike(b)}>
+                <LikeIcon size={14} fill={b.isLike ? "#ff6633" : "#82848a"} />
+                {b.liked}
               </div>
             </div>
-          </Link>
-        );
-      })}
+          </div>
+        ))}
+      </div>
 
-      {shops.length > 0 && !noMore && !loading ? (
-        <div style={{ textAlign: "center", margin: "12px 0" }}>
-          <button className="btn" onClick={loadMore} disabled={loadingMore}>
-            {loadingMore ? "加载中…" : "加载更多"}
-          </button>
-        </div>
-      ) : null}
+      <FootBar activeBtn={1} />
     </div>
   );
 }

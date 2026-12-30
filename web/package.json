@@ -2,7 +2,7 @@
   "name": "sun-life-web",
   "version": "1.0.0",
   "private": true,
-  "description": "sun_life 前端（Next.js + TypeScript）：登录、店铺、笔记、Feed、秒杀",
+  "description": "sun_life 前端：旧版静态页（黑马点评）的 Next.js + TypeScript 重构，外观与色调沿用",
   "scripts": {
     "dev": "next dev -p 3000",
     "build": "next build",

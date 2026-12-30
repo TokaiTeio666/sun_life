@@ -1,99 +1,216 @@
 "use client";
 
-import Link from "next/link";
+import { useCallback, useEffect, useRef, useState, type ChangeEvent } from "react";
 import { useRouter } from "next/navigation";
-import { useEffect, useState, type FormEvent } from "react";
-import { ApiError, api, getToken } from "@/lib/api";
+import { api, errText, getToken } from "@/lib/api";
+import { message } from "@/lib/message";
+import type { Shop, UserDTO } from "@/lib/types";
+import "@/styles/page-blog-edit.css";
 
-/** 发布探店笔记：POST /blog（需登录），body {shopId, title, images, content}；images 为逗号分隔的 URL */
+/** 复刻旧页 <transition name="el-zoom-in-bottom"> 的进入/离开 300ms 过渡（类定义在 element.css） */
+function useZoomBottom(show: boolean): { mounted: boolean; cls: string } {
+  const [mounted, setMounted] = useState(false);
+  const [cls, setCls] = useState("");
+  useEffect(() => {
+    let raf = 0;
+    let timer = 0;
+    if (show) {
+      setMounted(true);
+      setCls("el-zoom-in-bottom-enter");
+      // 两帧后再切到 -enter-active，确保浏览器先算出初始态（scaleY(0)/opacity:0）再起过渡
+      raf = requestAnimationFrame(() => {
+        raf = requestAnimationFrame(() => setCls("el-zoom-in-bottom-enter-active"));
+      });
+    } else if (mounted) {
+      setCls("el-zoom-in-bottom-leave-active");
+      timer = window.setTimeout(() => {
+        setMounted(false);
+        setCls("");
+      }, 300);
+    }
+    return () => {
+      cancelAnimationFrame(raf);
+      window.clearTimeout(timer);
+    };
+  }, [show, mounted]);
+  return { mounted, cls };
+}
+
+/**
+ * 发笔记（对应旧静态页 blog-edit.html）：
+ * 顶部 取消 / 发笔记 / 发布 → 上传照片（POST /upload/blog，删除 GET /upload/blog/delete）
+ * → 标题、正文 → 关联商户（底部弹层里按名称搜索 GET /shop/of/name 选择）→ 发布 POST /blog → 回个人主页。
+ */
 export default function BlogEditPage() {
   const router = useRouter();
-  const [shopId, setShopId] = useState("");
-  const [title, setTitle] = useState("");
-  const [images, setImages] = useState("");
-  const [content, setContent] = useState("");
-  const [message, setMessage] = useState("");
-  const [submitting, setSubmitting] = useState(false);
-  const [needLogin, setNeedLogin] = useState(false);
+  const fileRef = useRef<HTMLInputElement | null>(null);
 
-  useEffect(() => {
-    if (!getToken()) {
-      setNeedLogin(true);
-      return;
-    }
-    // 从店铺详情页「写探店笔记」跳过来时带 ?shopId=，避免用 useSearchParams 触发 Suspense 要求
-    const q = new URLSearchParams(window.location.search).get("shopId");
-    if (q) setShopId(q);
+  const [fileList, setFileList] = useState<string[]>([]);
+  const [title, setTitle] = useState("");
+  const [content, setContent] = useState("");
+  const [showDialog, setShowDialog] = useState(false);
+  const dialog = useZoomBottom(showDialog);
+  const [shops, setShops] = useState<Shop[]>([]);
+  const [shopName, setShopName] = useState("");
+  const [selectedShop, setSelectedShop] = useState<Shop | null>(null);
+
+  const queryShops = useCallback((name: string) => {
+    api<Shop[]>("/shop/of/name", { params: { name } })
+      .then((data) => setShops(data ?? []))
+      .catch((e) => message.error(errText(e)));
   }, []);
 
-  const submit = async (e: FormEvent) => {
-    e.preventDefault();
-    if (submitting) return;
-    const sid = Number(shopId);
-    if (!Number.isFinite(sid) || sid <= 0) {
-      setMessage("请填写正确的店铺 id");
+  // 进页面先校验登录（与旧页 checkLogin 一致），并预取商户列表
+  useEffect(() => {
+    if (!getToken()) {
+      window.location.href = "/login";
       return;
     }
-    if (!title.trim()) {
-      setMessage("请填写标题");
-      return;
-    }
-    setSubmitting(true);
-    setMessage("");
-    try {
-      const res = await api<number>("/blog", {
-        method: "POST",
-        body: { shopId: sid, title: title.trim(), images: images.trim(), content },
-      });
-      if (!res.success || !res.data) {
-        setMessage(res.errorMsg ?? "发布失败");
-        return;
-      }
-      router.push(`/blog/${res.data}`);
-    } catch (e) {
-      if (e instanceof ApiError && e.status === 401) {
-        setNeedLogin(true);
-        return;
-      }
-      setMessage(e instanceof ApiError ? e.message : "发布失败，请稍后重试");
-    } finally {
-      setSubmitting(false);
-    }
+    api<UserDTO>("/user/me").catch((e) => {
+      message.error(errText(e));
+      window.setTimeout(() => {
+        window.location.href = "/login";
+      }, 200);
+    });
+    queryShops("");
+  }, [queryShops]);
+
+  const openFileDialog = () => fileRef.current?.click();
+
+  const fileSelected = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = ""; // 允许再次选择同一个文件
+    if (!file) return;
+    const formData = new FormData();
+    formData.append("file", file);
+    api<string>("/upload/blog", { method: "POST", body: formData })
+      .then((data) => {
+        if (data) setFileList((prev) => prev.concat(`/imgs${data}`));
+      })
+      .catch((err) => message.error(errText(err)));
   };
 
-  if (needLogin) {
-    return (
-      <div className="card">
-        请先 <Link href="/login" style={{ color: "#2563eb" }}>登录</Link> 后发布笔记。
-      </div>
-    );
-  }
+  const deletePic = (i: number) => {
+    const name = fileList[i].replace(/^\/imgs/, "");
+    api("/upload/blog/delete", { params: { name } })
+      .then(() => setFileList((prev) => prev.filter((_, idx) => idx !== i)))
+      .catch((err) => message.error(errText(err)));
+  };
+
+  const submitBlog = () => {
+    api<number>("/blog", {
+      method: "POST",
+      body: {
+        title,
+        content,
+        images: fileList.join(","),
+        shopId: selectedShop?.id,
+      },
+    })
+      .then(() => router.push("/info"))
+      .catch((err) => message.error(errText(err)));
+  };
+
+  const selectShop = (s: Shop) => {
+    setSelectedShop(s);
+    setShowDialog(false);
+  };
 
   return (
-    <div className="card">
-      <h2 style={{ marginTop: 0 }}>发布探店笔记</h2>
-      <form onSubmit={submit}>
-        <div className="field">
-          <label htmlFor="shopId">店铺 id</label>
-          <input id="shopId" value={shopId} onChange={(e) => setShopId(e.target.value)} inputMode="numeric" placeholder="例如 1" />
+    <div className="pg-blog-edit">
+      <div className="header">
+        <div className="header-cancel-btn" onClick={() => router.back()}>
+          取消
         </div>
-        <div className="field">
-          <label htmlFor="title">标题</label>
-          <input id="title" value={title} onChange={(e) => setTitle(e.target.value)} placeholder="一句话推荐这家店" />
+        <div className="header-title">
+          &nbsp;&nbsp;发笔记
+          <i className="el-icon-info" />
         </div>
-        <div className="field">
-          <label htmlFor="images">图片 URL（多张用英文逗号分隔）</label>
-          <input id="images" value={images} onChange={(e) => setImages(e.target.value)} placeholder="https://example.com/a.jpg,https://example.com/b.jpg" />
+        <div className="header-commit">
+          <div className="header-commit-btn" onClick={submitBlog}>
+            发布
+          </div>
         </div>
-        <div className="field">
-          <label htmlFor="content">正文</label>
-          <textarea id="content" value={content} onChange={(e) => setContent(e.target.value)} placeholder="说说这家店怎么样…" />
+      </div>
+
+      <div className="upload-box">
+        <input type="file" name="file" ref={fileRef} style={{ display: "none" }} onChange={fileSelected} />
+        <div className="upload-btn" onClick={openFileDialog}>
+          <i className="el-icon-camera" />
+          <div style={{ fontSize: 12, lineHeight: "12px" }}>上传照片</div>
         </div>
-        <button className="btn primary" type="submit" disabled={submitting}>
-          {submitting ? "发布中…" : "发布"}
-        </button>
-        {message ? <div className="message" style={{ marginTop: 8 }}>{message}</div> : null}
-      </form>
+        <div className="pic-list">
+          {fileList.map((f, i) => (
+            <div className="pic-box" key={`${f}-${i}`}>
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img src={f} alt="" />
+              <i className="el-icon-close" onClick={() => deletePic(i)} />
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <div className="blog-title">
+        <input
+          value={title}
+          onChange={(e) => setTitle(e.target.value)}
+          type="text"
+          placeholder="填写标题更容易上首页哦~"
+        />
+      </div>
+      <div className="blog-content">
+        <textarea
+          value={content}
+          onChange={(e) => setContent(e.target.value)}
+          placeholder="最近打卡了什么地方，有什么新奇体验呢？"
+        />
+      </div>
+      <div className="divider" />
+      <div className="blog-shop" onClick={() => setShowDialog(true)}>
+        <div className="shop-left">关联商户</div>
+        {selectedShop ? (
+          <div>{selectedShop.name}</div>
+        ) : (
+          <div>
+            去选择&nbsp;
+            <i className="el-icon-arrow-right" />
+          </div>
+        )}
+      </div>
+
+      {showDialog ? <div className="mask" onClick={() => setShowDialog(false)} /> : null}
+      {dialog.mounted ? (
+        <div className={`shop-dialog ${dialog.cls}`}>
+          <div className="blog-shop">
+            <div className="shop-left">关联商户</div>
+          </div>
+          <div className="search-bar">
+            <div className="city-select">
+              杭州 <i className="el-icon-arrow-down" />
+            </div>
+            <div className="search-input">
+              <i className="el-icon-search" onClick={() => queryShops(shopName)} />
+              <input
+                value={shopName}
+                onChange={(e) => setShopName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") queryShops(shopName);
+                }}
+                type="text"
+                placeholder="搜索商户名称"
+              />
+            </div>
+          </div>
+          <div className="shop-list">
+            {shops.map((s) => (
+              <div className="shop-item" key={s.id} onClick={() => selectShop(s)}>
+                <div className="shop-name">{s.name}</div>
+                <div>{s.area}</div>
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

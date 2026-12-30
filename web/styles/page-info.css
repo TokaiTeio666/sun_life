@@ -1,0 +1,193 @@
+/* 由 deploy/frontend/html/css/info.css 自动加作用域前缀 .pg-info 而来（只加前缀，不改任何样式值；外观与旧静态页一致） */
+.pg-info { height: 100%; }
+.pg-info .header {
+    width: 100%;
+    line-height: 40px;
+    height: 6%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    border-bottom: 2px solid #ff6633;
+}.pg-info .header-back-btn {
+    width: 10%;
+    color: #ff6633;
+    font-size: 22px;
+}.pg-info .header-title {
+    width: 90%;
+    text-align: center;
+    font-size: 18px;
+    font-family: Hiragino Sans GB,Arial,Helvetica,"\5B8B\4F53",sans-serif;
+}.pg-info .basic {
+    height: 15%;
+    display: flex;
+    justify-content: space-between;
+    padding: 15px 15px 5px 15px;
+}.pg-info .basic-icon {
+    width: 80px;
+    height: 80px;
+    padding: 1px;
+    background-color: #fff;
+    border-radius: 50%;
+    box-shadow: 0 0 3px 2px rgba(0, 0, 0, 0.07);
+}.pg-info .basic-icon img {
+    border-radius: 50%;
+    width: 100%;
+    height: 100%;
+}.pg-info .basic-info {
+    width: 54%;
+    padding: 8px;
+}.pg-info .basic-info .name {
+    overflow: hidden;
+    font-weight: bold;
+    font-size: 14px;
+}.pg-info .basic-info span {
+    display: inline-block;
+    padding: 0 10px;
+    background-color: #eeeded;
+    margin: 5px 0 10px;
+    border-radius: 2px;
+ }.pg-info .edit-btn {
+    width: 90%;
+    line-height: 20px;
+    border-radius: 12px;
+    text-align: center;
+    border: #eeeded 1px solid;
+    box-shadow: 0 1px 2px 1px rgba(0, 0, 0, 0.04);
+}.pg-info .logout-btn {
+    width: 18%;
+    margin-top: 8px;
+    height: 20px;
+    line-height: 20px;
+    color: white;
+    padding: 0 2px;
+    border-radius: 3px;
+    background-color: #f63;
+    box-shadow: 0 1px 2px 1px rgba(0, 0, 0, 0.04);
+}.pg-info .introduce {
+    padding: 0 15px;
+}.pg-info .content {
+    height: 61%;
+}.pg-info .edit-container {
+    background-color: #f4f4f4;
+}.pg-info .divider {
+    height: 1px;
+    background-color: #e4e4e4;
+}.pg-info .info-box {
+    margin-bottom: 10px;
+    padding: 5px 15px;
+    background-color: #fff;
+}.pg-info .info-item {
+    display: flex;
+    justify-content: space-between;
+    line-height: 40px;
+}.pg-info .info-btn {
+    display: flex;
+}.pg-info .info-btn div {
+    margin-left: 5px;
+}.pg-info .blog-item {
+    display: flex;
+    padding: 10px;
+    height: 90px;
+    width: 90%;
+    box-shadow: 1px 1px 4px 1px rgba(0,0,0,0.1);
+    margin-bottom: 10px;
+}.pg-info .blog-img {
+    width: 70px;
+    height: 90px;
+    margin-right: 10px;
+}.pg-info .blog-img img {
+    width: 100%;
+    height: 100%;
+}.pg-info .blog-info {
+    width: 50%;
+    flex-grow: 1;
+}.pg-info .blog-title {
+    line-height: 20px;
+}.pg-info .blog-liked {
+    line-height: 16px;
+    align-items: center;
+}.pg-info .blog-liked img {
+    width: 16px;
+    height: 16px;
+}.pg-info .blog-comments i {
+    font-size: 16px;
+}.pg-info .follow-info {
+    display: flex;
+    justify-content: space-between;
+    padding: 15px 10px 5px 10px;
+    align-items: center;
+}.pg-info .follow-info-icon {
+    width: 15%;
+    padding: 1px;
+    background-color: #fff;
+    border-radius: 50%;
+    box-shadow: 0 0 3px 2px rgba(0, 0, 0, 0.07);
+}.pg-info .follow-info-icon img {
+    border-radius: 50%;
+    width: 100%;
+    height: 100%;
+}.pg-info .follow-info-name {
+    width: 56%;
+    padding: 8px;
+    font-size: 14px;
+}.pg-info .follow-info-btn {
+    width: 30%;
+    font-size: 10px;
+    line-height: 20px;
+    height: 20px;
+    border: #ff6633 1px solid;
+    color: #ff6633;
+    border-radius: 5px;
+    text-align: center;
+}
+
+/*达人探店列表*/
+.pg-info .blog-list {
+    height: 100%;
+    width: 100%;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-around;
+    overflow-y: auto;
+}.pg-info .blog-box {
+    width: 90%;
+    background-color: #fff;
+    margin: 5px 0;
+    box-shadow: 0 3px 4px 1px rgba(0, 0, 0, 0.1);
+    border-radius: 3px;
+}.pg-info .blog-img2 img {
+    width: 100%;
+    border-radius: 3px;
+}.pg-info .blog-title {
+    padding: 2px 10px;
+    line-height: 24px;
+    width: 92%;
+    overflow: hidden;
+}.pg-info .blog-foot {
+    display: flex;
+    justify-content: space-between;
+    margin: 10px 0 5px 0;
+    padding: 0 10px;
+}.pg-info .blog-user-icon {
+    width: 10%;
+    margin-right: 3px;
+}.pg-info .blog-user-name {
+    width: 65%;
+    overflow: hidden;
+}.pg-info .blog-user-icon img {
+    width: 100%;
+}.pg-info .blog-liked {
+    width: 25%;
+    display: flex;
+    justify-content: flex-end;
+}.pg-info .blog-liked img {
+    width: 30%;
+    height: 75%;
+    margin-right: 2px;
+}
+
+/* info.html / other-info.html 内联样式 */
+.pg-info .el-tabs--bottom .el-tabs__item.is-bottom:nth-child(2), .pg-info .el-tabs--bottom .el-tabs__item.is-top:nth-child(2), .pg-info .el-tabs--top .el-tabs__item.is-bottom:nth-child(2), .pg-info .el-tabs--top .el-tabs__item.is-top:nth-child(2) { padding-left: 15px; }
+.pg-info .el-tabs, .pg-info .el-tab-pane { height: 100%; }
+.pg-info .el-tabs__header { height: 10%; }
+.pg-info .el-tabs__content { height: 90%; }

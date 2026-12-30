@@ -6,16 +6,30 @@ export interface Result<T> {
   total?: number;
 }
 
+// 登录用户 / 作者 / 点赞用户 / 共同关注（GET /user/me、/blog/likes/{id} 等）
 export interface UserDTO {
   id: number;
   nickName: string;
   icon: string;
 }
 
-// 商铺类型 GET /shop-type/list
+// 用户详情（GET /user/info/{id}）：没有详情时后端返回空 data
+export interface UserInfo {
+  userId?: number;
+  city?: string;
+  introduce?: string;
+  fans?: number;
+  followee?: number;
+  gender?: number;
+  birthday?: string;
+  credits?: number;
+  level?: number;
+}
+
+// 商铺类型 GET /shop-type/list（icon 形如 "/types/ms.png"）
 export interface ShopType {
   id: number;
-  name: string;
+  name?: string;
   icon?: string;
   sort?: number;
 }
@@ -25,18 +39,22 @@ export interface Shop {
   id: number;
   name: string;
   typeId: number;
+  /** 逗号分隔的图片 URL */
   images: string;
   area?: string;
   address: string;
   x: number;
   y: number;
-  /** 人均消费，单位分 */
+  /** 人均消费（元） */
   avgPrice?: number;
   sold: number;
   comments: number;
+  /** 评分，满分 50（页面按 score/10 展示成 5 星） */
   score: number;
   openHours?: string;
   distance?: number;
+  createTime?: string;
+  updateTime?: string;
 }
 
 // 优惠券 GET /voucher/list/{shopId}
@@ -58,7 +76,7 @@ export interface Voucher {
   endTime?: string;
 }
 
-// 探店笔记 GET /blog/{id}、/blog/of/me、/blog/of/follow 等
+// 探店笔记 GET /blog/{id}、/blog/hot、/blog/of/me、/blog/of/follow 等
 export interface Blog {
   id: number;
   shopId: number;
@@ -76,20 +94,9 @@ export interface Blog {
   updateTime?: string;
 }
 
-// 关注 Feed 滚动分页 GET /blog/of/follow：{list, minTime, offset}
+// 关注流滚动分页 GET /blog/of/follow：{list, minTime, offset}
 export interface ScrollResult {
   list: Blog[] | null;
   minTime: number;
   offset: number;
-}
-
-/** images 字段是逗号分隔的 URL，取第一张；没有则返回空串 */
-export function firstImage(images?: string): string {
-  if (!images) return "";
-  return images.split(",").map((s) => s.trim()).find(Boolean) ?? "";
-}
-
-/** 分转元 */
-export function yuan(cents?: number): string {
-  return ((cents ?? 0) / 100).toFixed(2);
 }

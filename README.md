@@ -30,7 +30,7 @@
 | --- | --- | --- |
 | 语言 / 框架 | Go 1.23：标准库 `net/http`（1.22+ 路由模式）写 4 个微服务；`Gin` 写独立 API 网关 | 4 个无状态微服务可各自多副本；网关统一入口 |
 | 网关 | **Go API 网关**（`hmdp-go/services/gateway`，Gin）：按路径第一段路由到各服务、去掉 `/api` 前缀、未知路径 404 JSON、后端不可达 502/504 JSON、自身指标；**nginx** 为入口：同源托管 Next.js 页面、`/api` 反代到网关、秒杀接口按 IP 限流（20r/s） | `deploy/frontend/nginx.conf` 不再维护后端路由表 |
-| 前端 | **Next.js 15（App Router）+ TypeScript**（`web/`） | 登录、店铺、笔记、Feed（滚动游标分页）、秒杀页（服务器时间倒计时 + 轮询订单状态 + `Idempotency-Key` 幂等提交） |
+| 前端 | **Next.js 15（App Router）+ TypeScript**（`web/`）：按旧版静态页（`deploy/frontend/html`，Vue 2）逐页重构，色调与外观沿用（复制原 `element.css` / `main.css` / 各页 CSS 并加 `.pg-*` 作用域） | 首页（商品类型宫格 + 热门笔记两列瀑布）、商铺列表/详情、笔记详情/发布、登录（验证码 + 密码页）、个人主页/资料编辑/他人主页（关注流滚动分页）；秒杀券：服务器时间倒计时 + 轮询订单状态 + `Idempotency-Key` 幂等提交 |
 | 数据库 | PostgreSQL 16 + pgx v5 | 业务数据（2026-11 由 MySQL 8 迁移）；高可用模式下主从自动切换 |
 | 缓存 | Redis 7 + go-redis v9 | 缓存、布隆过滤器、BitMap、HyperLogLog、GEO、ZSet Feed、库存与 Lua 扣减；高可用模式下哨兵 |
 | 本地缓存 | golang-lru + Redis Pub/Sub 失效广播 | 登录态、店铺详情、热门笔记、售罄标记的进程内一级缓存 |
@@ -416,10 +416,10 @@ sun_life/
 │   ├── backup/              WAL-G 镜像、备份 sidecar、PITR 恢复脚本与演练
 │   ├── drills/              秒杀一致性演练、可观测与降级演练
 │   ├── logging/             Loki / Promtail 配置
-│   ├── frontend/            入口 nginx 配置（Next.js 页面 + /api 反代到网关）与旧版静态页
+│   ├── frontend/            入口 nginx 配置（Next.js 页面 + /api 反代到网关）与旧版静态页（Vue 2，仅作重构对照保留）
 │   ├── ha/                  哨兵 / PG 主从脚本、故障演练 failover_drill.py
 │   └── monitoring/          Prometheus 配置与告警规则、Alertmanager 与 IM 适配器、Grafana 看板与数据源、exporter 配置
-├── web/                     Next.js 15 + TypeScript 前端（登录 / 店铺 / 笔记 / Feed / 秒杀）
+├── web/                     Next.js 15 + TypeScript 前端（旧静态页逐页重构：首页 / 商铺列表·详情 / 笔记详情·发布 / 登录 / 个人主页）
 ├── perf/                    JMeter 脚本、token 生成、锁失效演示；baseline/ 为容量基线工具与结果摘要
 ├── docs/                    设计、实测、演练、问题记录与接口文档（索引见 docs/README.md）
 ├── plan/                    各阶段技术方案

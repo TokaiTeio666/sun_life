@@ -1,43 +1,13 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ApiError, api, formatLocalTime, parseLocalTime, serverTimeOffset } from "@/lib/api";
+import { ApiError, api, getToken, parseLocalTime, serverTimeOffset } from "@/lib/api";
+import { formatPrice, formatVoucherRange } from "@/lib/format";
+import { message } from "@/lib/message";
 import type { Voucher } from "@/lib/types";
-import { yuan } from "@/lib/types";
 
 const POLL_INTERVAL_MS = 1000;
 const MAX_POLLS = 60;
-
-// 订单状态（GET /voucher-order/status/{orderId}）：-1 下单失败（库存已退回，可重新抢）；0 尚未创建（消息排队中）；
-// 1 未支付；2 已支付；3 已核销；4 已取消；5 退款中；6 已退款
-function orderStatusText(status: number): string {
-  switch (status) {
-    case -1:
-      return "下单失败，库存已退回，可重新抢购";
-    case 0:
-      return "排队中，正在创建订单…";
-    case 1:
-      return "下单成功，待支付";
-    case 2:
-      return "已支付";
-    case 3:
-      return "已核销";
-    case 4:
-      return "已取消";
-    case 5:
-      return "退款中";
-    case 6:
-      return "已退款";
-    default:
-      return `未知状态（${status}）`;
-  }
-}
-
-function newIdemKey(): string {
-  // 后端限制 1~64 位字母、数字、-、_；crypto.randomUUID() 带连字符，满足要求
-  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return crypto.randomUUID();
-  return `k-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
-}
 
 function two(n: number): string {
   return String(n).padStart(2, "0");
@@ -48,11 +18,23 @@ function formatCountdown(ms: number): string {
   return `${two(Math.floor(s / 3600))}:${two(Math.floor((s % 3600) / 60))}:${two(s % 60)}`;
 }
 
+function newIdemKey(): string {
+  // 后端限制 1~64 位字母、数字、-、_；crypto.randomUUID() 带连字符，满足要求
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  return `k-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
 type Phase = "syncing" | "before" | "open" | "ended";
 
 /**
- * 秒杀券面板：倒计时用「服务器时间」判断（HTTP Date 校准偏移，最终以服务端 Redis TIME 为准），
- * 提交带 Idempotency-Key（重试复用同一个，后端返回同一订单号），成功后轮询订单状态直到落库。
+ * 秒杀券（优惠券列表里的 .voucher-box，外观与旧静态页 shop-detail.html 的秒杀券一致）。
+ * 行为沿用后端增强后的秒杀链路：
+ * - 用 HTTP Date 头校准「服务器时间 − 本机时间」判断未开始 / 可抢 / 已结束并显示倒计时
+ *   （最终是否可抢仍由服务端 Lua 里的 Redis TIME 判定）；
+ * - 提交带 Idempotency-Key（crypto.randomUUID()）：网络异常 / 超时重试复用同一个 key，
+ *   业务失败（库存不足等）或订单最终失败（-1）才换新 key；
+ * - 提交成功后每 1s 轮询 GET /voucher-order/status/{orderId}（最多 60 次，终态停止），
+ *   status=1 时按钮变成「去支付」，点击调 POST /voucher-order/pay/{orderId}。
  */
 export default function SeckillPanel({ voucher }: { voucher: Voucher }) {
   const beginAt = parseLocalTime(voucher.beginTime);
@@ -61,12 +43,12 @@ export default function SeckillPanel({ voucher }: { voucher: Voucher }) {
   const [offset, setOffset] = useState<number | null>(null); // 服务器时间 − 本机时间（ms），null = 同步中
   const [now, setNow] = useState<number>(() => Date.now());
   const [submitting, setSubmitting] = useState(false);
-  const [orderId, setOrderId] = useState<number | null>(null);
+  // 订单号是雪花号（约 4.4e16，超过 JS 安全整数 2^53）：从接口按原始 JSON 数字字面量以字符串保存，后续 URL 原样拼接
+  const [orderId, setOrderId] = useState<string | null>(null);
   const [status, setStatus] = useState<number | null>(null);
-  const [message, setMessage] = useState("");
+  // 轮询 60 次仍未到终态（或连续 60 次查询失败）时为 true：按钮恢复可点，文案变「重新查询」，点击继续轮询
+  const [pollStopped, setPollStopped] = useState(false);
 
-  // 幂等键：一次「新的提交」生成一个 UUID；网络异常 / 超时 / 5xx 后重试沿用同一个 key（后端返回同一订单号），
-  // 只有业务失败（success=false，后端未写幂等键）或订单最终失败（-1）才丢弃，下一次点击重新生成。
   const idemKeyRef = useRef<string | null>(null);
   const statusRef = useRef<number | null>(null);
   const pollTimerRef = useRef<number | null>(null);
@@ -96,27 +78,21 @@ export default function SeckillPanel({ voucher }: { voucher: Voucher }) {
     }
   }, []);
 
-  // poll 轮询订单状态：0（消息排队中）继续等，-1（下单失败，库存已退回）允许重新抢，其余为终态停止轮询
+  // 轮询订单状态：0 排队中继续等，-1 下单失败（库存已退回，可重抢），1 待支付，其余终态停止
   const poll = useCallback(
-    (id: number, attempt: number) => {
+    (id: string, attempt: number) => {
       stopPoll();
       pollTimerRef.current = window.setTimeout(async () => {
         if (!aliveRef.current) return;
         try {
-          const res = await api<number>(`/voucher-order/status/${id}`, { timeoutMs: 5000 });
+          const st = Number(await api<number>(`/voucher-order/status/${id}`, { timeoutMs: 5000 }));
           if (!aliveRef.current) return;
-          if (!res.success) {
-            if (attempt + 1 < MAX_POLLS) poll(id, attempt + 1);
-            else setMessage("查询订单状态失败，请稍后重试");
-            return;
-          }
-          const st = Number(res.data);
           statusRef.current = st;
           setStatus(st);
-          setMessage(orderStatusText(st));
           if (st === 0) {
             if (attempt + 1 >= MAX_POLLS) {
-              setMessage("订单确认超时，请稍后在订单页查看结果（同一幂等键不会重复下单）");
+              setPollStopped(true);
+              message.error("订单确认超时，可点击「重新查询」查看结果");
               return;
             }
             poll(id, attempt + 1);
@@ -126,15 +102,20 @@ export default function SeckillPanel({ voucher }: { voucher: Voucher }) {
             // 最终失败：后端已回补库存，整个提交当作没发生，换新幂等键允许重新抢
             idemKeyRef.current = null;
             setOrderId(null);
+            message.error("下单失败，库存已退回，可重新抢购");
+            return;
+          }
+          if (st === 1) {
+            message.success("订单已创建，请点击「去支付」");
           }
         } catch (e) {
           if (!aliveRef.current) return;
-          if (e instanceof ApiError && e.status === 401) {
-            setMessage("登录已失效，请重新登录后查看订单");
-            return;
-          }
+          if (e instanceof ApiError && e.status === 401) return; // api 已清登录态并跳登录页
           if (attempt + 1 < MAX_POLLS) poll(id, attempt + 1);
-          else setMessage("查询订单状态失败，请稍后重试");
+          else {
+            setPollStopped(true);
+            message.error("查询订单状态失败，可点击「重新查询」重试");
+          }
         }
       }, POLL_INTERVAL_MS);
     },
@@ -150,124 +131,162 @@ export default function SeckillPanel({ voucher }: { voucher: Voucher }) {
           ? "ended"
           : "open";
 
+  const payable = status === 1 && orderId !== null;
+  // 排队中但轮询已停止：允许手动重新查询（订单可能已创建，只是确认超时）
+  const requery = status === 0 && pollStopped && orderId !== null;
+  const stockOut = (voucher.stock ?? 0) < 1;
+  const disabled =
+    !payable && !requery && (phase !== "open" || submitting || (status !== null && status !== -1) || stockOut);
+
   const submit = useCallback(async () => {
-    if (submitting || phase !== "open") return;
-    // 已成功下单（未支付及之后的状态）或正在排队时不允许重复提交
-    if (statusRef.current !== null && statusRef.current !== -1) return;
     const key = idemKeyRef.current ?? newIdemKey();
     idemKeyRef.current = key;
     setSubmitting(true);
-    setMessage("正在抢购…");
     statusRef.current = null;
     setStatus(null);
+    setPollStopped(false);
     try {
-      const res = await api<number>(`/voucher-order/seckill/${voucher.id}`, {
+      const data = await api<string>(`/voucher-order/seckill/${voucher.id}`, {
         method: "POST",
         headers: { "Idempotency-Key": key },
         timeoutMs: 8000,
+        rawNumber: true, // 订单号超过 2^53，取原始数字串避免 JSON.parse 丢精度
       });
       if (!aliveRef.current) return;
-      if (!res.success) {
-        // 业务失败（库存不足 / 重复下单 / 未开始 / 已结束）：后端没有写幂等键，丢弃后下次点击重新生成
+      const id = String(data ?? "");
+      if (!/^\d+$/.test(id)) {
         idemKeyRef.current = null;
-        setMessage(res.errorMsg ?? "抢购失败");
-        return;
-      }
-      const id = Number(res.data);
-      if (!Number.isFinite(id) || id <= 0) {
-        idemKeyRef.current = null;
-        setMessage("抢购结果异常，请稍后重试");
+        message.error("抢购结果异常，请稍后重试");
         return;
       }
       setOrderId(id);
       statusRef.current = 0;
       setStatus(0);
-      setMessage(orderStatusText(0));
+      message.success(`抢购成功，订单id：${id}`);
       poll(id, 0);
     } catch (e) {
       if (!aliveRef.current) return;
+      if (e instanceof ApiError && e.business) {
+        // 业务失败（库存不足 / 重复下单 / 未开始 / 已结束）：后端没有写幂等键，丢弃后下次点击重新生成
+        idemKeyRef.current = null;
+        message.error(e.message);
+        return;
+      }
       if (e instanceof ApiError && e.status === 401) {
         idemKeyRef.current = null;
-        setMessage("请先登录后再抢购");
         return;
       }
-      // 网络异常 / 超时 / 5xx：请求可能已经到达服务端并下单成功 —— 保留同一个幂等键，
+      if (e instanceof ApiError && e.status === 429) {
+        message.error(e.message);
+        return;
+      }
+      // 网络异常 / 超时 / 5xx：请求可能已到达服务端并下单成功 —— 保留同一个幂等键，
       // 重试时后端直接返回同一个订单号，不会扣两次库存
       const reason = e instanceof ApiError ? e.message : "网络异常";
-      setMessage(`${reason}，点击重试（同一幂等键，不会重复下单）`);
+      message.error(`${reason}，点击重试（同一幂等键，不会重复下单）`);
     } finally {
       if (aliveRef.current) setSubmitting(false);
     }
-  }, [phase, poll, submitting, voucher.id]);
+  }, [poll, voucher.id]);
 
   const pay = useCallback(async () => {
-    if (orderId === null || submitting) return;
+    if (orderId === null) return;
     setSubmitting(true);
     try {
-      const res = await api(`/voucher-order/pay/${orderId}`, { method: "POST" });
+      await api(`/voucher-order/pay/${orderId}`, { method: "POST" });
       if (!aliveRef.current) return;
-      if (!res.success) {
-        setMessage(res.errorMsg ?? "支付失败");
-        return;
-      }
       statusRef.current = 2;
       setStatus(2);
-      setMessage(orderStatusText(2));
+      message.success("支付成功");
     } catch (e) {
-      if (aliveRef.current) setMessage(e instanceof ApiError ? e.message : "支付失败，请稍后重试");
+      if (aliveRef.current) message.error(e instanceof Error ? e.message : "支付失败，请稍后重试");
     } finally {
       if (aliveRef.current) setSubmitting(false);
     }
-  }, [orderId, submitting]);
+  }, [orderId]);
 
-  const countdown =
-    phase === "before" && beginAt !== null
-      ? `距开始 ${formatCountdown(beginAt - (now + (offset ?? 0)))}`
-      : phase === "open" && endAt !== null
-        ? `距结束 ${formatCountdown(endAt - (now + (offset ?? 0)))}`
+  const onClick = () => {
+    if (submitting) return;
+    if (!getToken()) {
+      message.error("请先登录");
+      window.setTimeout(() => {
+        window.location.href = "/login";
+      }, 200);
+      return;
+    }
+    // 待支付订单不依赖活动时间：活动结束后仍处在 30 分钟支付窗口内，先去支付
+    if (payable) {
+      void pay();
+      return;
+    }
+    // 轮询超时后手动重新查询订单状态（复用同一订单号，不会重复下单）
+    if (requery && orderId !== null) {
+      setPollStopped(false);
+      poll(orderId, 0);
+      return;
+    }
+    if (phase === "syncing") return;
+    if (phase === "before") {
+      message.error("优惠券抢购尚未开始！");
+      return;
+    }
+    if (phase === "ended") {
+      message.error("优惠券抢购已经结束！");
+      return;
+    }
+    if (stockOut) {
+      message.error("库存不足，请刷新再试试！");
+      return;
+    }
+    // 已下单（排队 / 待支付 / 已支付…）但不处于可支付状态时不重复提交
+    if (status !== null && status !== -1) return;
+    void submit();
+  };
+
+  let buttonLabel = "限时抢购";
+  if (submitting) buttonLabel = "提交中…";
+  else if (status === 0) buttonLabel = pollStopped ? "重新查询" : "排队中…";
+  else if (status === 1) buttonLabel = "去支付";
+  else if (status === 2) buttonLabel = "已支付";
+  else if (status !== null && status > 2) buttonLabel = "已下单";
+  else if (status === -1) buttonLabel = "重新抢购";
+
+  const range = formatVoucherRange(voucher.beginTime, voucher.endTime);
+  const remainText =
+    offset !== null && phase === "before" && beginAt !== null
+      ? `（距开始 ${formatCountdown(beginAt - (now + offset))}）`
+      : offset !== null && phase === "open" && endAt !== null
+        ? `（距结束 ${formatCountdown(endAt - (now + offset))}）`
         : "";
 
-  let label = "立即抢购";
-  if (phase === "syncing") label = "同步服务器时间…";
-  else if (phase === "before") label = "未开始";
-  else if (phase === "ended") label = "已结束";
-  else if (submitting) label = "提交中…";
-  else if (status === 0) label = "排队中…";
-  else if (status === 1) label = "已抢到，待支付";
-  else if (status !== null && status >= 2) label = "已下单";
-  else if (status === -1) label = "重新抢购";
-
-  const submitDisabled = phase !== "open" || submitting || (status !== null && status !== -1);
-
   return (
-    <div className="card voucher seckill">
-      <div className="row between">
-        <div>
-          <div className="voucher-title">{voucher.title}</div>
-          {voucher.subTitle ? <div className="muted">{voucher.subTitle}</div> : null}
-        </div>
-        <div className="price">
-          <span className="pay">¥{yuan(voucher.payValue)}</span>
-          <span className="muted"> 抢 {yuan(voucher.actualValue)} 元代金券</span>
+    <div className="voucher-box">
+      <div className="voucher-circle">
+        <div className="voucher-b" />
+        <div className="voucher-b" />
+        <div className="voucher-b" />
+      </div>
+      <div className="voucher-left">
+        <div className="voucher-title">{voucher.title}</div>
+        <div className="voucher-subtitle">{voucher.subTitle}</div>
+        <div className="voucher-price">
+          <div>￥ {formatPrice(voucher.payValue)}</div>{" "}
+          <span>{(voucher.payValue * 10) / voucher.actualValue}折</span>
         </div>
       </div>
-      {voucher.rules ? <div className="muted small">{voucher.rules}</div> : null}
-      <div className="muted small">
-        {voucher.beginTime ? <span>开始 {formatLocalTime(voucher.beginTime)}</span> : null}
-        {voucher.endTime ? <span> · 结束 {formatLocalTime(voucher.endTime)}</span> : null}
-        {countdown ? <strong> · {countdown}</strong> : null}
-        {voucher.stock !== undefined ? <span> · 剩余 {voucher.stock}</span> : null}
-      </div>
-      <div className="row gap">
-        <button className="btn primary" onClick={submit} disabled={submitDisabled}>
-          {label}
-        </button>
-        {status === 1 && orderId !== null ? (
-          <button className="btn" onClick={pay} disabled={submitting}>
-            去支付
-          </button>
-        ) : null}
-        {message ? <span className="message">{message}</span> : null}
+      <div className="voucher-right">
+        <div className="seckill-box">
+          <div className={`voucher-btn${disabled ? " disable-btn" : ""}`} onClick={onClick}>
+            {buttonLabel}
+          </div>
+          <div className="seckill-stock">
+            剩余 <span>{voucher.stock ?? 0}</span> 张
+          </div>
+          <div className="seckill-time">
+            {range}
+            {remainText}
+          </div>
+        </div>
       </div>
     </div>
   );
